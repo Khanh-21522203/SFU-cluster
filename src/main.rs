@@ -1,12 +1,13 @@
-//! SFU Cluster Platform — Main Binary
+//! SFU Cluster Platform -- Main Binary
 //!
 //! Single binary that supports multiple roles via `--role`:
-//! - `gateway`  — Signal Gateway only
-//! - `node`     — SFU Node (forwarding engine + relay + heartbeat)
-//! - `control`  — Control Plane (Room Manager + SE + NHM + Admin)
-//! - `full`     — All roles in one process (development mode)
+//! - `gateway`  -- Signal Gateway only
+//! - `node`     -- SFU Node (forwarding engine + relay + heartbeat)
+//! - `control`  -- Control Plane (Room Manager + SE + NHM + Admin)
+//! - `full`     -- All roles in one process (development mode)
 
 use clap::Parser;
+use sfu_cluster::state::{StateStoreConfig, init as state_init};
 
 #[derive(Parser)]
 #[command(
@@ -37,16 +38,15 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     tracing::info!(role = %cli.role, config = %cli.config, "Starting SFU Cluster");
 
-    // TODO: Load and validate configuration
+    // TODO: Load and validate configuration from TOML.
+    // For now we use defaults, which boot a single-node dev cluster.
     // let config = sfu_cluster::config::load(&cli.config)?;
+    let state_cfg = StateStoreConfig::default();
 
-    // TODO: Initialize metrics registry
+    // TODO: Initialize metrics registry.
     // sfu_cluster::metrics::init(&config.observability)?;
 
-    // TODO: Initialize cluster state store (Raft + Gossip)
-    // let state_store = sfu_cluster::state::init(&config.state_store).await?;
-
-    // TODO: Initialize policy client
+    // TODO: Initialize policy client.
     // let policy_client = sfu_cluster::policy::client::PolicyClient::new(
     //     &config.policy_executor.endpoint,
     //     config.policy_executor.timeout_ms,
@@ -56,35 +56,53 @@ async fn main() -> anyhow::Result<()> {
     match cli.role.as_str() {
         "gateway" => {
             tracing::info!("Starting Signal Gateway");
-            // TODO: Start Signal Gateway (WebSocket + gRPC signaling server)
-            // sfu_cluster::gateway::start(config, state_store).await?;
+            // TODO: Start Signal Gateway (WebSocket + gRPC signaling server).
+            // State store is not required by the gateway tier.
+            // sfu_cluster::gateway::start(config, ...).await?;
             tokio::signal::ctrl_c().await?;
         }
         "node" => {
             tracing::info!("Starting SFU Node");
-            // TODO: Start SFU Node
+            // TODO: Start SFU Node.
             //   - Initialize forwarding engine (SubscriptionTableHandle, SrtpSessionPool, RtpRouter)
             //   - Initialize relay connection manager (quinn endpoint)
-            //   - Start heartbeat sender (1 s interval)
+            //   - Start heartbeat sender (1 s interval, publishes NodeCapacity to gossip)
             //   - Start gRPC server for SfuNodeControl service
             //   - Bind UDP socket for ICE/DTLS/SRTP
             tokio::signal::ctrl_c().await?;
         }
         "control" => {
             tracing::info!("Starting Control Plane");
-            // TODO: Start Control Plane
-            //   - Join Raft group
-            //   - Start gossip daemon
-            //   - Initialize Room Manager
+
+            // Bootstrap the two-tier state store (Raft + SWIM gossip).
+            let state_store = state_init(&state_cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("State store init failed: {}", e))?;
+
+            tracing::info!("State store ready");
+
+            // TODO: Start Control Plane services.
+            //   - Initialize Room Manager (consumes state_store)
             //   - Initialize Subscription Engine (subscribe to Raft commits)
-            //   - Initialize Node Health Monitor
-            //   - Start Admin API server
-            //   - Start background workers
+            //       let commit_rx = state_store.subscribe_commits();
+            //   - Initialize Node Health Monitor (consumes SWIM death channel)
+            //   - Start Admin API gRPC server
+            //   - Start background workers (policy executor watchdog, etc.)
+            let _ = state_store; // prevent unused-variable warning until wired
             tokio::signal::ctrl_c().await?;
         }
         "full" => {
             tracing::info!("Starting Full mode (all roles)");
-            // TODO: Start all roles in one process (development mode)
+
+            // Bootstrap the state store for full-mode dev runs.
+            let state_store = state_init(&state_cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("State store init failed: {}", e))?;
+
+            tracing::info!("State store ready (full mode)");
+
+            // TODO: Start all roles in one process.
+            let _ = state_store;
             tokio::signal::ctrl_c().await?;
         }
         _ => {

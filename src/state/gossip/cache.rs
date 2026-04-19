@@ -3,13 +3,13 @@
 //! Provides < 1 ms reads for all hot tier data. Updated by incoming
 //! gossip messages and push-on-change events from the Raft state machine.
 //!
-//! See `docs/control-plane/state-store.md § Gossip Cache`.
+//! See `docs/control-plane/state-store.md # Gossip Cache`.
 
 use crate::state::gossip::entry::GossipEntry;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// TTL constants matching the documentation.
 pub mod ttl {
@@ -22,7 +22,7 @@ pub mod ttl {
     pub const SUBSCRIPTION_VERSION: Duration = Duration::from_secs(10);
 }
 
-/// Local gossip cache — the hot tier read surface.
+/// Local gossip cache -- the hot tier read surface.
 ///
 /// All reads are O(1) from the local `HashMap`. Writes upsert with
 /// last-write-wins version semantics. A background GC task (`gc_expired`)
@@ -59,7 +59,7 @@ impl GossipCache {
 
     /// Publish a new local entry under `key` with the given `value` and `ttl`.
     ///
-    /// Version is auto-incremented atomically under the write lock — no TOCTOU
+    /// Version is auto-incremented atomically under the write lock -- no TOCTOU
     /// gap between reading the current version and inserting the new entry.
     pub fn publish(&self, key: &str, value: Vec<u8>, origin: NodeId, ttl: Duration) {
         let updated_at_unix_ms = std::time::SystemTime::now()
@@ -67,7 +67,7 @@ impl GossipCache {
             .unwrap_or_default()
             .as_millis() as i64;
 
-        // Single write-lock acquisition — version increment and insert are atomic.
+        // Single write-lock acquisition -- version increment and insert are atomic.
         let mut map = self.entries.write().expect("gossip cache write lock poisoned");
         let next_version = map.get(key).map(|e| e.version + 1).unwrap_or(1);
         let entry = GossipEntry::new(
@@ -79,6 +79,52 @@ impl GossipCache {
             ttl,
         );
         map.insert(key.to_string(), entry);
+    }
+
+    // -----------------------------------------------------------------------
+    // Domain-level publish helpers
+    // -----------------------------------------------------------------------
+
+    /// Publish a `NodeCapacity` snapshot to the local cache and begin
+    /// SWIM piggyback dissemination.
+    ///
+    /// Values are JSON-encoded (interim). Replace with protobuf encoding
+    /// once `proto::NodeCapacity` is wired (`// TODO: proto`).
+    ///
+    /// # Errors
+    /// Returns `SfuError::Internal` if JSON encoding fails (e.g., non-finite
+    /// floats in `cpu_load_pct` or `egress_bandwidth_gbps`).
+    pub fn publish_node_capacity(
+        &self,
+        origin: NodeId,
+        cap: &NodeCapacity,
+    ) -> SfuResult<()> {
+        let key = format!("node/capacity/{}", cap.node_id.0);
+        // TODO: replace with proto::NodeCapacity::encode(cap)
+        let bytes = serde_json::to_vec(cap).map_err(|e| {
+            SfuError::Internal(format!("NodeCapacity JSON encode failed: {}", e))
+        })?;
+        self.publish(&key, bytes, origin, ttl::NODE_CAPACITY);
+        Ok(())
+    }
+
+    /// Publish a `RoomTopologySnapshot` to the local cache and begin
+    /// SWIM piggyback dissemination.
+    ///
+    /// # Errors
+    /// Returns `SfuError::Internal` if JSON encoding fails.
+    pub fn publish_room_topology(
+        &self,
+        origin: NodeId,
+        snap: &RoomTopologySnapshot,
+    ) -> SfuResult<()> {
+        let key = format!("room/topology/{}", snap.room_id.0);
+        // TODO: replace with proto::RoomTopology::encode(snap)
+        let bytes = serde_json::to_vec(snap).map_err(|e| {
+            SfuError::Internal(format!("RoomTopologySnapshot JSON encode failed: {}", e))
+        })?;
+        self.publish(&key, bytes, origin, ttl::ROOM_TOPOLOGY);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -97,51 +143,60 @@ impl GossipCache {
 
     /// Read a room topology snapshot from the hot tier.
     ///
-    /// Returns `None` if the entry is missing or expired — caller should fall
-    /// back to a linearizable Raft read and repopulate the cache.
+    /// Returns `None` if the entry is missing or expired -- caller should
+    /// fall back to a linearizable Raft read and repopulate the cache.
     ///
-    /// # Deserialization
-    /// The raw bytes are a serialized protobuf `RoomTopology` message.
-    /// Full deserialization is wired in the proto conversion layer (TODO).
-    pub fn get_room_topology(&self, room_id: &RoomId) -> Option<GossipEntry> {
+    /// Call `RoomTopology::from(snap)` to convert back to a full domain type
+    /// including reconstructed `Instant` timestamps.
+    ///
+    /// # Serialisation
+    /// JSON-encoded `RoomTopologySnapshot` (interim; TODO: proto decode).
+    pub fn get_room_topology(&self, room_id: &RoomId) -> Option<RoomTopologySnapshot> {
         let key = format!("room/topology/{}", room_id.0);
-        self.get(&key)
+        let entry = self.get(&key)?;
+        // TODO: replace with proto::RoomTopology::decode(&mut entry.value.as_slice())
+        serde_json::from_slice(&entry.value).ok()
     }
 
     /// Read a node's capacity snapshot from the hot tier.
     ///
     /// Returns `None` if the entry is missing or expired.
     ///
-    /// # Deserialization
-    /// TODO: deserialize `entry.value` (protobuf `NodeCapacity`) into the
-    /// `NodeCapacity` domain struct once the proto module is wired.
+    /// # Serialisation
+    /// JSON-encoded `NodeCapacity` (interim; TODO: proto decode).
     pub fn get_node_capacity(&self, node_id: &NodeId) -> Option<NodeCapacity> {
         let key = format!("node/capacity/{}", node_id.0);
-        let _entry = self.get(&key)?;
-        // TODO: proto::NodeCapacity::decode(&mut _entry.value.as_slice())
-        //       .ok().and_then(|p| p.try_into().ok())
-        None
+        let entry = self.get(&key)?;
+        // TODO: replace with proto::NodeCapacity::decode(&mut entry.value.as_slice())
+        serde_json::from_slice(&entry.value).ok()
     }
 
     /// Assemble a full `ClusterSnapshot` from all non-expired node capacity entries.
     ///
     /// This snapshot is passed to the Policy Executor for placement scoring.
-    ///
-    /// # Deserialization
-    /// TODO: deserialize each capacity entry once proto module is wired.
     pub fn get_cluster_snapshot(&self) -> ClusterSnapshot {
         let map = self.entries.read().expect("gossip cache read lock poisoned");
         let nodes: Vec<NodeCapacity> = map
             .iter()
             .filter(|(k, _)| k.starts_with("node/capacity/"))
             .filter(|(_, v)| !v.is_expired())
-            .filter_map(|(_, _v)| {
-                // TODO: proto::NodeCapacity::decode(&mut _v.value.as_slice())
-                //       .ok().and_then(|p| p.try_into().ok())
-                None
-            })
+            // TODO: replace with proto::NodeCapacity::decode
+            .filter_map(|(_, v)| serde_json::from_slice(&v.value).ok())
             .collect();
         ClusterSnapshot { nodes }
+    }
+
+    // -----------------------------------------------------------------------
+    // SWIM piggyback support
+    // -----------------------------------------------------------------------
+
+    /// Return a snapshot of all non-expired entries for SWIM piggyback.
+    ///
+    /// Called by `SwimDaemon` when assembling outgoing `Ping`/`Ack` messages.
+    /// Returns a value copy so the caller holds no lock.
+    pub fn entries_snapshot(&self) -> Vec<GossipEntry> {
+        let map = self.entries.read().expect("gossip cache read lock poisoned");
+        map.values().filter(|e| !e.is_expired()).cloned().collect()
     }
 
     // -----------------------------------------------------------------------

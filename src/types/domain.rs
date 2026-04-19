@@ -8,7 +8,34 @@ use crate::types::enums::*;
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// Time helpers
+// ---------------------------------------------------------------------------
+
+/// Convert a Unix-epoch millisecond timestamp to a process-local `Instant`.
+///
+/// Used when deserialising gossip entries that carry `joined_at_unix_ms`
+/// back into `ParticipantState.joined_at`.
+pub(crate) fn unix_ms_to_instant(unix_ms: i64) -> Instant {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let elapsed_ms = (now_ms - unix_ms).max(0) as u64;
+    Instant::now() - Duration::from_millis(elapsed_ms)
+}
+
+/// Convert a process-local `Instant` to a Unix-epoch millisecond timestamp.
+pub(crate) fn instant_to_unix_ms(instant: Instant) -> i64 {
+    let elapsed = instant.elapsed();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    now_ms - elapsed.as_millis() as i64
+}
 
 // ---------------------------------------------------------------------------
 // Room & Participant
@@ -68,7 +95,7 @@ impl Default for RoomConfig {
 // ---------------------------------------------------------------------------
 
 /// Information about a published media track.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub track_id:         TrackId,
     pub kind:             MediaKind,
@@ -78,7 +105,7 @@ pub struct TrackInfo {
 }
 
 /// Simulcast layer descriptor (available on a published track).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SimulcastLayer {
     /// 0=low, 1=medium, 2=high
     pub spatial:      u8,
@@ -90,7 +117,7 @@ pub struct SimulcastLayer {
 /// Simulcast layer configuration (target for a subscriber).
 ///
 /// Used in `EgressEntry.simulcast_config` and policy layer hints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerConfig {
     pub spatial:  u8,
     pub temporal: u8,
@@ -103,7 +130,10 @@ pub struct LayerConfig {
 /// Node capacity snapshot — published to gossip hot tier every 1 s.
 ///
 /// See `docs/control-plane/state-store.md § node/capacity/{node_id}`.
-#[derive(Debug, Clone)]
+///
+/// `Serialize`/`Deserialize` enables JSON round-trip through gossip cache
+/// (`GossipEntry.value`). Replace with protobuf encoding in a future pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeCapacity {
     pub node_id:               NodeId,
     pub region:                String,
@@ -122,6 +152,86 @@ pub struct NodeCapacity {
 #[derive(Debug, Clone)]
 pub struct ClusterSnapshot {
     pub nodes: Vec<NodeCapacity>,
+}
+
+// ---------------------------------------------------------------------------
+// Gossip-serializable room topology snapshots
+// ---------------------------------------------------------------------------
+
+/// Serialisable mirror of `ParticipantState` for gossip hot-tier storage.
+///
+/// Replaces `Instant joined_at` with `i64 joined_at_unix_ms` (Unix epoch ms)
+/// so the struct can be round-tripped through `serde_json` in `GossipEntry`.
+///
+/// Convert back to `ParticipantState` via `From<ParticipantStateSnapshot>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParticipantStateSnapshot {
+    pub peer_id:           PeerId,
+    pub node:              NodeId,
+    pub publisher_tracks:  Vec<TrackInfo>,
+    pub subscriptions:     Vec<TrackId>,
+    /// Unix epoch milliseconds when this participant joined.
+    pub joined_at_unix_ms: i64,
+    pub state:             PeerState,
+}
+
+/// Serialisable mirror of `RoomTopology` for gossip hot-tier storage.
+///
+/// Participants are stored as `ParticipantStateSnapshot` (no `Instant`).
+/// Convert back to `RoomTopology` via `From<RoomTopologySnapshot>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomTopologySnapshot {
+    pub room_id:      RoomId,
+    pub participants: HashMap<PeerId, ParticipantStateSnapshot>,
+    pub node_groups:  HashMap<NodeId, Vec<PeerId>>,
+    pub relay_graph:  Vec<(NodeId, NodeId)>,
+    pub version:      u64,
+}
+
+impl From<&RoomTopology> for RoomTopologySnapshot {
+    fn from(t: &RoomTopology) -> Self {
+        let participants = t.participants.iter().map(|(id, p)| {
+            let snap = ParticipantStateSnapshot {
+                peer_id:           p.peer_id.clone(),
+                node:              p.node.clone(),
+                publisher_tracks:  p.publisher_tracks.clone(),
+                subscriptions:     p.subscriptions.clone(),
+                joined_at_unix_ms: instant_to_unix_ms(p.joined_at),
+                state:             p.state,
+            };
+            (id.clone(), snap)
+        }).collect();
+        Self {
+            room_id:      t.room_id.clone(),
+            participants,
+            node_groups:  t.node_groups.clone(),
+            relay_graph:  t.relay_graph.clone(),
+            version:      t.version,
+        }
+    }
+}
+
+impl From<RoomTopologySnapshot> for RoomTopology {
+    fn from(snap: RoomTopologySnapshot) -> Self {
+        let participants = snap.participants.into_iter().map(|(id, p)| {
+            let state = ParticipantState {
+                peer_id:          p.peer_id,
+                node:             p.node,
+                publisher_tracks: p.publisher_tracks,
+                subscriptions:    p.subscriptions,
+                joined_at:        unix_ms_to_instant(p.joined_at_unix_ms),
+                state:            p.state,
+            };
+            (id, state)
+        }).collect();
+        Self {
+            room_id:      snap.room_id,
+            participants,
+            node_groups:  snap.node_groups,
+            relay_graph:  snap.relay_graph,
+            version:      snap.version,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

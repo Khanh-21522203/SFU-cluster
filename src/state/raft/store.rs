@@ -211,6 +211,14 @@ impl SfuStateMachine {
         self.commit_tx.subscribe()
     }
 
+    /// Clone the broadcast sender so callers can subscribe without locking.
+    ///
+    /// Used by `SfuRaftClient::new()` to store the sender separately,
+    /// enabling lock-free `subscribe_commits()` calls on the client.
+    pub fn commit_sender(&self) -> broadcast::Sender<RaftCommitEvent> {
+        self.commit_tx.clone()
+    }
+
     pub fn get_room(&self, room_id: &RoomId) -> Option<&RoomPlacement> {
         self.rooms.get(room_id)
     }
