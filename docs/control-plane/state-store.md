@@ -331,6 +331,20 @@ Cache miss rate depends on TTL and update frequency. In steady state (active roo
 
 The Policy Executor receives a `ClusterSnapshot` (a full list of `NodeCapacity` records) as part of every `EvaluatePlacement` call. This snapshot is assembled by the Control Plane from the gossip hot tier before calling the Policy Executor. The SFU nodes themselves do not read the state store directly.
 
+### Control Plane Internal Read Strategy
+
+The Control Plane (Room Manager, Subscription Engine, Node Health Monitor) does **not** read from the gossip hot tier for its own decision logic. Instead, it maintains an **in-memory mirror of the committed Raft state** — updated synchronously whenever the Raft state machine applies a log entry.
+
+| Reader | Read Source | Rationale |
+|---|---|---|
+| **Room Manager** | In-memory Raft mirror | Placement decisions require the exact committed topology; ~100 ms gossip propagation delay is unacceptable |
+| **Subscription Engine** | Topology pushed at Raft commit time (in-process) | SE is triggered by Raft commit events and receives the topology object directly — never reads gossip |
+| **Node Health Monitor** | SWIM gossip for detection; Raft write for authoritative record | Gossip for fast detection; Raft for the durable failure declaration |
+| **SFU Nodes** | Gossip hot tier | Nodes need low-latency eventual reads; they never make placement decisions |
+| **Policy Executor** | `ClusterSnapshot` assembled from gossip | Capacity scoring tolerates ≤ 5 s staleness; mitigated by the Room Manager's pre-Raft capacity check |
+
+Gossip is a **read optimization for external consumers** (SFU nodes, monitoring), not a correctness dependency for the Control Plane itself.
+
 ---
 
 ## Consistency Boundaries
@@ -377,6 +391,20 @@ The Policy Executor receives a `ClusterSnapshot` (a full list of `NodeCapacity` 
 | No new rooms can be created |
 | No placement decisions can be made |
 | Recovery: restore quorum; Raft re-elects leader; state is durably recovered from log |
+
+### Combined Failure: Gossip Stale + Raft Unavailable
+
+This scenario occurs when the Raft leader is in election AND gossip propagation is lagging (e.g. a network partition affects both Raft replication and gossip fanout simultaneously).
+
+| Behavior | Reason |
+|---|---|
+| New joins **blocked** | No Raft writes possible; same as Raft-only failure |
+| Existing participants **unaffected** | SFU nodes serve existing sessions from local Subscription Tables |
+| Subscription recomputes **paused** | SE is triggered by Raft commit events; no commits → no triggers fire → gossip staleness is irrelevant |
+| SFU node gossip reads **may be stale** | Stale capacity/topology reads on SFU nodes are acceptable per consistency boundaries; no new placements are occurring anyway |
+| Recovery | Raft elects new leader + gossip anti-entropy reconciles simultaneously |
+
+**Key insight:** Because the Subscription Engine is driven by Raft commit events (not gossip polls), gossip staleness during a Raft outage cannot cause incorrect subscription plans. No topology changes are committed during the outage — there is nothing to recompute.
 
 ---
 

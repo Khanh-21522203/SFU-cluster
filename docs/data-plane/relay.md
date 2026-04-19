@@ -107,6 +107,9 @@ stateDiagram-v2
     Stalled --> Active : Remote drains its buffer — flow credit restored
     Stalled --> Failed : Backpressure persists > 2s (remote node overloaded)
     Failed --> [*] : Notify Subscription Engine · potentially reroute
+
+    Active --> Expired : No SE renewal received within 20s deadline
+    Expired --> [*] : RELAY_FIN sent autonomously · Subscription Engine notified
 ```
 
 **Stream ID assignment:** The Relay Manager assigns stream IDs internally. The peer node associates each stream with a (publisher_node, SSRC) tuple via the relay packet header.

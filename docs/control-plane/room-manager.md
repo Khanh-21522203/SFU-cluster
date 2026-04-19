@@ -130,7 +130,7 @@ flowchart TB
 
 ### Capacity Check
 
-Before accepting a placement decision from PlacementPolicy, the Room Manager validates the chosen node:
+Before accepting a placement decision from PlacementPolicy, the Room Manager validates the chosen node. This step is also the **stale-data defense for placement**: because the `ClusterSnapshot` passed to `PlacementPolicy` is assembled from the gossip hot tier (up to 5 s stale for node capacity data), the capacity check is the last gate before any Raft write is committed.
 
 | Check | Condition | Action on failure |
 |---|---|---|
@@ -140,6 +140,8 @@ Before accepting a placement decision from PlacementPolicy, the Room Manager val
 | Room allowed on node | Node not in `deny_list` for this room | Reject |
 
 If no valid node remains after validation, the Room Manager returns `503 Room Full` to the client.
+
+> **v1 staleness note:** The capacity check in v1 re-reads from the gossip hot tier — the same source used for placement scoring. The 10% CPU headroom buffer (90% threshold) is intentionally sized to absorb the expected staleness window. In v2, the capacity check will issue a direct synchronous `CanAcceptPeer` RPC to the target SFU node for a fresh, authoritative answer before the Raft write, eliminating the stale-capacity placement risk entirely.
 
 ---
 

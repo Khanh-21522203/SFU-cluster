@@ -102,6 +102,15 @@ flowchart TB
 
 **Batching:** Events arriving within a 5 ms window are batched into a single recompute. This prevents cascading recomputes during rapid join sequences (e.g. 10 participants joining a room in quick succession).
 
+### Trigger Source: Raft Commit Events
+
+All topology-changing triggers (T1–T6) originate from **Raft commit events**, not from gossip polls. When the Raft state machine applies a log entry (e.g. `PlaceParticipant`, `EvictParticipant`), it pushes the resulting `RoomTopology` object directly to the Subscription Engine in-process alongside the trigger type.
+
+Consequences:
+- The SE **never reads gossip** to obtain the room topology for subscription computation
+- The topology the SE receives is always the exact committed state — zero propagation delay, zero staleness
+- If Raft is unavailable (leader election in progress), no commits occur → no triggers fire → the SE is idle, which is correct because no topology changes are being committed during that window
+
 ---
 
 ## Computation Flow
@@ -109,7 +118,7 @@ flowchart TB
 ```mermaid
 flowchart TB
     TRIGGER["Trigger event(s) received"] --> BATCH["Batch window: 5ms\ncollect concurrent events"]
-    BATCH --> FETCH_TOPO["Fetch RoomTopology v_N\nfrom gossip hot tier"]
+    BATCH --> FETCH_TOPO["Use RoomTopology v_N\npushed by Raft state machine\n(in-process, zero propagation delay)"]
     FETCH_TOPO --> AFFECTED["Determine affected subscribers:\n• All subscribers (if publisher left/joined)\n• One subscriber (if manual change)\n• All subscribers of migrated peer's publishers"]
     AFFECTED --> LOOP_START["For each affected subscriber:"]
     LOOP_START --> FETCH_LAYER["Call LayerHintPolicy per publisher track\n(50ms deadline)"]
@@ -303,6 +312,40 @@ for each (publisher_node, ssrc) in to_open:
 for each (publisher_node, ssrc) in to_close:
     call publisher_node.CloseRelayStream(target=subscriber_node, ssrc=ssrc)
 ```
+
+### Relay Stream Renewal (Heartbeat)
+
+Relay streams require periodic **renewal** from the Subscription Engine to prevent orphaned streams from persisting after close command failures or SE restarts.
+
+The SFU node's Relay Manager enforces a renewal deadline per active stream. If no renewal arrives within the deadline, the node closes the stream **autonomously** without waiting for an explicit `CloseRelayStream` command.
+
+| Timer | Value | Config Key |
+|---|---|---|
+| Renewal interval (SE → SFU) | 10 s | `relay.renewal_interval_secs` |
+| Auto-close deadline (SFU-side) | 20 s (2 × renewal interval) | Derived |
+
+```mermaid
+sequenceDiagram
+    participant SE  as Subscription Engine
+    participant NA  as SFU Node A (publisher side)
+
+    loop Every 10s
+        SE->>NA: RenewRelayStreams(active_ssrcs=[42, 101] for NodeB)
+        NA->>NA: Reset auto-close timer for each SSRC
+        NA-->>SE: OK
+    end
+
+    Note over NA: No renewal received for SSRC=42 within 20s
+    NA->>NA: Auto-close relay stream (SSRC=42 → Node B)
+    Note over NA: Sends RELAY_FIN · releases stream state
+```
+
+This self-cleaning mechanism handles cases where:
+- A `CloseRelayStream` command was lost in transit
+- The SE restarted and lost its in-memory relay demand matrix without cleanly issuing close commands
+- A diff algorithm bug caused a stream to be absent from the demand matrix without a close command being issued
+
+The existing 60 s GC audit (full relay graph vs. current subscription plans) remains as a secondary safety net to catch bugs in the renewal tracking itself.
 
 ---
 
