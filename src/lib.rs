@@ -26,3 +26,4 @@ pub mod policy;
 pub mod control;
 pub mod gateway;
 pub mod admin;
+pub mod rpc;

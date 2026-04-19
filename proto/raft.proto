@@ -1,0 +1,151 @@
+syntax = "proto3";
+package sfu.raft;
+
+// ── Core openraft types ────────────────────────────────────────────────────
+//
+// LeaderId carries term + optional voted_for (Option<NID>).
+// Maps to openraft::impls::leader_id_std::LeaderId<u64, u64>.
+message LeaderId {
+    uint64          term      = 1;
+    optional uint64 voted_for = 2;
+}
+
+// Vote: leader_id (LeaderId) + committed flag.
+message Vote {
+    LeaderId leader_id = 1;
+    bool     committed = 2;
+}
+
+// LogId uses CommittedLeaderId (std mode = just the term, no voted_for).
+// Maps to openraft::LogId<CommittedLeaderId<u64>>.
+message LogId {
+    uint64 term  = 1;   // CommittedLeaderId is a transparent wrapper of term
+    uint64 index = 2;
+}
+
+// ── Application entries ────────────────────────────────────────────────────
+
+// Mirror of openraft::EntryPayload.
+message EntryPayload {
+    oneof payload {
+        BlankEntry    blank           = 1;
+        RaftCommandPb normal          = 2;
+        // Membership changes: serde_json(Membership<u64, BasicNode>).
+        // JSON avoids mapping the complex joint-consensus structure to proto.
+        bytes         membership_json = 3;
+    }
+}
+
+message BlankEntry {}
+
+// Mirror of crate::state::raft::commands::RaftCommand.
+// Field numbers match RaftCommand variant ordering for readability.
+message RaftCommandPb {
+    oneof command {
+        PlaceParticipant  place_participant  = 1;
+        EvictParticipant  evict_participant  = 2;
+        RegisterNode      register_node      = 3;
+        DeregisterNode    deregister_node    = 4;
+        DeclareNodeFailed declare_node_failed = 5;
+        CreateRoom        create_room        = 6;
+        DestroyRoom       destroy_room       = 7;
+    }
+}
+
+message PlaceParticipant  {
+    string room_id      = 1;
+    string peer_id      = 2;
+    string node_id      = 3;
+    int64  joined_at_ms = 4;
+}
+
+message EvictParticipant  { string room_id = 1; string peer_id = 2; }
+
+message RegisterNode {
+    string node_id        = 1;
+    string advertise_addr = 2;   // "host:port"
+    string region         = 3;
+    string data_center    = 4;
+}
+
+message DeregisterNode    { string node_id = 1; }
+
+message DeclareNodeFailed {
+    string          node_id        = 1;
+    int64           detected_at_ms = 2;
+    string          declared_by    = 3;
+    repeated string rooms_affected = 4;
+}
+
+message CreateRoom {
+    string room_id     = 1;
+    bytes  config_json = 2;   // serde_json(RoomConfig)
+}
+
+message DestroyRoom { string room_id = 1; }
+
+message Entry {
+    LogId        log_id  = 1;
+    EntryPayload payload = 2;
+}
+
+// ── Raft RPC service ───────────────────────────────────────────────────────
+
+service RaftService {
+    rpc AppendEntries (AppendEntriesRequest)  returns (AppendEntriesResponse);
+    rpc Vote          (VoteRequest)           returns (VoteResponse);
+    // Client streams 512 KiB chunks; server replies once with SnapshotResponse.
+    rpc FullSnapshot  (stream SnapshotChunk)  returns (SnapshotResponse);
+}
+
+message AppendEntriesRequest {
+    Vote            vote          = 1;
+    optional LogId  prev_log_id  = 2;
+    repeated Entry  entries      = 3;
+    optional LogId  leader_commit = 4;
+}
+
+// Maps 1-to-1 to openraft's AppendEntriesResponse<C> enum variants.
+enum AppendResult {
+    APPEND_SUCCESS         = 0;
+    APPEND_PARTIAL_SUCCESS = 1;
+    APPEND_CONFLICT        = 2;
+    APPEND_HIGHER_VOTE     = 3;
+}
+
+message AppendEntriesResponse {
+    AppendResult   result          = 1;
+    optional LogId matching_log_id = 2;   // PartialSuccess(Option<LogId>)
+    optional Vote  higher_vote     = 3;   // HigherVote(Vote)
+}
+
+message VoteRequest {
+    Vote           vote        = 1;
+    optional LogId last_log_id = 2;
+}
+
+message VoteResponse {
+    Vote           vote        = 1;
+    bool           vote_granted = 2;
+    optional LogId last_log_id  = 3;
+}
+
+// Snapshot transfer — 512 KiB chunks.
+// First chunk (offset == 0) carries meta and leader_vote.
+message SnapshotChunk {
+    bytes  data    = 1;
+    uint64 offset  = 2;
+    bool   is_last = 3;
+    optional SnapshotMeta meta        = 4;
+    optional Vote         leader_vote = 5;
+}
+
+message SnapshotMeta {
+    optional LogId last_log_id     = 1;
+    bytes          membership_json  = 2;   // serde_json(StoredMembership<u64, BasicNode>)
+    string         snapshot_id      = 3;
+}
+
+message SnapshotResponse {
+    Vote vote = 1;
+}

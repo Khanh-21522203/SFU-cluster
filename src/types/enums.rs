@@ -1,11 +1,13 @@
 //! Enumerations for participant state, node health, media kind,
 //! placement strategy, and other categorical domain values.
 
+use serde::{Serialize, Deserialize};
+
 /// Participant lifecycle state within a room.
 ///
 /// State Machine: Connecting → Active → Migrating → Active (or Leaving)
 /// See `docs/control-plane/room-manager.md § Participant State Machine`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PeerState {
     /// ICE/DTLS in progress on the assigned SFU node. No media yet.
     Connecting,
@@ -21,7 +23,7 @@ pub enum PeerState {
 ///
 /// State Machine: Alive → Suspect (3 missed heartbeats) → Dead (2 more)
 /// See `docs/architecture.md § Node Health State Machine`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeHealth {
     Alive,
     Suspect,
@@ -29,7 +31,7 @@ pub enum NodeHealth {
 }
 
 /// Media kind for a published track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MediaKind {
     Audio,
     Video,
@@ -38,7 +40,7 @@ pub enum MediaKind {
 /// Room placement strategy (configured at room creation).
 ///
 /// See `docs/control-plane/room-manager.md § Placement Strategies`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlacementStrategy {
     /// Force all participants onto the same node. Zero relay.
     CoLocation,
@@ -49,7 +51,7 @@ pub enum PlacementStrategy {
 }
 
 /// Reason a specific node was chosen for placement (audit trail).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlacementReason {
     CoLocation,
     GeoProximity,
@@ -60,7 +62,7 @@ pub enum PlacementReason {
 /// Trigger that caused a rebalancing evaluation.
 ///
 /// See `docs/policy/framework.md § RebalancingPolicy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RebalancingTrigger {
     CpuThreshold,
     BandwidthSaturated,
@@ -69,7 +71,7 @@ pub enum RebalancingTrigger {
 }
 
 /// Reason a node was declared failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FailureReason {
     HeartbeatTimeout,
     NetworkPartition,

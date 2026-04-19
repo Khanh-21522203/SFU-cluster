@@ -5,6 +5,7 @@
 
 use crate::types::ids::*;
 use crate::types::enums::*;
+use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -41,7 +42,7 @@ pub struct ParticipantState {
 /// Room configuration set at creation time via `CreateRoom`.
 ///
 /// See `docs/control-plane/room-manager.md § CreateRoom`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
     pub placement_strategy:    PlacementStrategy,
     pub co_location_threshold: u32,
@@ -232,7 +233,7 @@ pub struct PeerStats {
 }
 
 /// Node registration record (Raft strong tier).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRegistration {
     pub node_id:        NodeId,
     pub advertise_addr: SocketAddr,

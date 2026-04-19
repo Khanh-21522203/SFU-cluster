@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-/// TTL constants from documentation.
+/// TTL constants matching the documentation.
 pub mod ttl {
     use std::time::Duration;
 
@@ -23,6 +23,10 @@ pub mod ttl {
 }
 
 /// Local gossip cache — the hot tier read surface.
+///
+/// All reads are O(1) from the local `HashMap`. Writes upsert with
+/// last-write-wins version semantics. A background GC task (`gc_expired`)
+/// removes stale entries every 10 s.
 pub struct GossipCache {
     entries: RwLock<HashMap<String, GossipEntry>>,
 }
@@ -34,18 +38,56 @@ impl GossipCache {
         }
     }
 
-    /// Insert or update a gossip entry. Higher version wins.
+    // -----------------------------------------------------------------------
+    // Writes
+    // -----------------------------------------------------------------------
+
+    /// Insert or update a gossip entry using last-write-wins version semantics.
+    ///
+    /// Higher `version` always wins. When equal, higher `updated_at_unix_ms`
+    /// wins. Expired entries are replaced unconditionally.
     pub fn upsert(&self, entry: GossipEntry) {
         let mut map = self.entries.write().expect("gossip cache write lock poisoned");
-        let dominated = map.get(&entry.key)
-            .map(|existing| entry.supersedes(existing))
-            .unwrap_or(true);
-        if dominated {
+        let should_insert = match map.get(&entry.key) {
+            None => true,
+            Some(existing) => existing.is_expired() || entry.supersedes(existing),
+        };
+        if should_insert {
             map.insert(entry.key.clone(), entry);
         }
     }
 
-    /// Read a gossip entry by key. Returns None if expired or missing.
+    /// Publish a new local entry under `key` with the given `value` and `ttl`.
+    ///
+    /// Version is auto-incremented atomically under the write lock — no TOCTOU
+    /// gap between reading the current version and inserting the new entry.
+    pub fn publish(&self, key: &str, value: Vec<u8>, origin: NodeId, ttl: Duration) {
+        let updated_at_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        // Single write-lock acquisition — version increment and insert are atomic.
+        let mut map = self.entries.write().expect("gossip cache write lock poisoned");
+        let next_version = map.get(key).map(|e| e.version + 1).unwrap_or(1);
+        let entry = GossipEntry::new(
+            key.to_string(),
+            value,
+            next_version,
+            updated_at_unix_ms,
+            origin,
+            ttl,
+        );
+        map.insert(key.to_string(), entry);
+    }
+
+    // -----------------------------------------------------------------------
+    // Reads
+    // -----------------------------------------------------------------------
+
+    /// Read a gossip entry by exact key.
+    ///
+    /// Returns `None` if the entry is missing or has expired.
     pub fn get(&self, key: &str) -> Option<GossipEntry> {
         let map = self.entries.read().expect("gossip cache read lock poisoned");
         map.get(key).and_then(|entry| {
@@ -53,46 +95,62 @@ impl GossipCache {
         })
     }
 
-    /// Convenience: get a node's capacity from the hot tier.
+    /// Read a room topology snapshot from the hot tier.
+    ///
+    /// Returns `None` if the entry is missing or expired — caller should fall
+    /// back to a linearizable Raft read and repopulate the cache.
+    ///
+    /// # Deserialization
+    /// The raw bytes are a serialized protobuf `RoomTopology` message.
+    /// Full deserialization is wired in the proto conversion layer (TODO).
+    pub fn get_room_topology(&self, room_id: &RoomId) -> Option<GossipEntry> {
+        let key = format!("room/topology/{}", room_id.0);
+        self.get(&key)
+    }
+
+    /// Read a node's capacity snapshot from the hot tier.
+    ///
+    /// Returns `None` if the entry is missing or expired.
+    ///
+    /// # Deserialization
+    /// TODO: deserialize `entry.value` (protobuf `NodeCapacity`) into the
+    /// `NodeCapacity` domain struct once the proto module is wired.
     pub fn get_node_capacity(&self, node_id: &NodeId) -> Option<NodeCapacity> {
-        let _key = format!("node/capacity/{}", node_id.0);
-        // TODO: get(key) → deserialize protobuf → convert to NodeCapacity
+        let key = format!("node/capacity/{}", node_id.0);
+        let _entry = self.get(&key)?;
+        // TODO: proto::NodeCapacity::decode(&mut _entry.value.as_slice())
+        //       .ok().and_then(|p| p.try_into().ok())
         None
     }
 
-    /// Assemble a full ClusterSnapshot from all node capacity entries.
+    /// Assemble a full `ClusterSnapshot` from all non-expired node capacity entries.
+    ///
+    /// This snapshot is passed to the Policy Executor for placement scoring.
+    ///
+    /// # Deserialization
+    /// TODO: deserialize each capacity entry once proto module is wired.
     pub fn get_cluster_snapshot(&self) -> ClusterSnapshot {
         let map = self.entries.read().expect("gossip cache read lock poisoned");
-        let nodes: Vec<NodeCapacity> = map.iter()
+        let nodes: Vec<NodeCapacity> = map
+            .iter()
             .filter(|(k, _)| k.starts_with("node/capacity/"))
             .filter(|(_, v)| !v.is_expired())
             .filter_map(|(_, _v)| {
-                // TODO: Deserialize v.value → NodeCapacity
+                // TODO: proto::NodeCapacity::decode(&mut _v.value.as_slice())
+                //       .ok().and_then(|p| p.try_into().ok())
                 None
             })
             .collect();
         ClusterSnapshot { nodes }
     }
 
-    /// Publish a new gossip entry with the given TTL.
-    pub fn publish(&self, key: &str, value: Vec<u8>, origin: NodeId, ttl: Duration) {
-        let entry = GossipEntry {
-            key:        key.to_string(),
-            value,
-            version:    self.next_version(key),
-            expires_at: Instant::now() + ttl,
-            origin,
-        };
-        self.upsert(entry);
-    }
+    // -----------------------------------------------------------------------
+    // Maintenance
+    // -----------------------------------------------------------------------
 
-    /// Get next version for a key (current + 1, or 1 if new).
-    fn next_version(&self, key: &str) -> u64 {
-        let map = self.entries.read().expect("gossip cache read lock poisoned");
-        map.get(key).map(|e| e.version + 1).unwrap_or(1)
-    }
-
-    /// Background GC: remove expired entries. Called every 10 s.
+    /// Remove all expired entries. Intended to run as a background task every 10 s.
+    ///
+    /// Returns the number of entries removed.
     pub fn gc_expired(&self) -> usize {
         let mut map = self.entries.write().expect("gossip cache write lock poisoned");
         let before = map.len();
