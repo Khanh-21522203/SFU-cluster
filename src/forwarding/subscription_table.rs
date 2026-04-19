@@ -1,0 +1,121 @@
+//! SubscriptionTable — the atomic boundary between control plane and data plane.
+//!
+//! The control plane builds a new `SubscriptionTable` snapshot and installs it
+//! via `SubscriptionTableHandle::swap()`. The forwarding hot path reads the
+//! current snapshot via `SubscriptionTableHandle::load()` — lock-free,
+//! zero-allocation.
+//!
+//! This is the RCU (Read-Copy-Update) pattern: readers never block writers,
+//! and writers never block readers.
+//!
+//! See `docs/data-plane/forwarding.md § Subscription Table`.
+
+use arc_swap::ArcSwap;
+use std::collections::HashMap;
+use std::sync::Arc;
+use crate::types::{PeerId, TransportKey, LayerConfig};
+
+/// Entry describing how to forward a packet to one subscriber.
+#[derive(Debug, Clone)]
+pub struct EgressEntry {
+    /// The subscriber receiving this forwarded stream.
+    pub subscriber_id:    PeerId,
+    /// Index into the SRTP session pool for re-encryption.
+    pub transport_key:    TransportKey,
+    /// Maximum simulcast layer to forward.
+    pub simulcast_config: LayerConfig,
+    /// Bandwidth cap (0 = unlimited).
+    pub max_bitrate_kbps: u32,
+    /// If false, this subscription is soft-paused (no packets forwarded).
+    pub active:           bool,
+    /// Outgoing SSRC (rewritten from publisher's SSRC).
+    pub ssrc_remap:       u32,
+}
+
+/// Immutable snapshot of the subscription routing table.
+///
+/// Key: publisher SSRC as received on this node.
+/// Value: list of subscribers that should receive this SSRC.
+#[derive(Debug)]
+pub struct SubscriptionTable {
+    /// Monotonically increasing version. Used for conflict detection.
+    pub version: u64,
+    /// SSRC → egress routing list.
+    pub entries: HashMap<u32, Vec<EgressEntry>>,
+}
+
+impl SubscriptionTable {
+    /// Create an empty table (used at startup before first push).
+    pub fn empty() -> Self {
+        Self {
+            version: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Look up egress entries for a given publisher SSRC.
+    ///
+    /// Called on every RTP packet — O(1) hash lookup.
+    #[inline]
+    pub fn lookup(&self, ssrc: u32) -> &[EgressEntry] {
+        self.entries.get(&ssrc).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Number of unique SSRCs being routed.
+    pub fn ssrc_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Total number of egress entries across all SSRCs.
+    pub fn total_egress_count(&self) -> usize {
+        self.entries.values().map(|v| v.len()).sum()
+    }
+}
+
+/// Thread-safe handle to the current SubscriptionTable.
+///
+/// # Usage
+///
+/// **Forwarding hot path** (readers): call `load()` to get an `Arc` guard.
+/// This is an atomic load — no lock, no allocation, no CAS loop.
+///
+/// **Control plane** (writer): call `swap()` to install a new snapshot.
+/// Old snapshot is dropped when the last reader releases it.
+pub struct SubscriptionTableHandle {
+    inner: ArcSwap<SubscriptionTable>,
+}
+
+impl SubscriptionTableHandle {
+    pub fn new() -> Self {
+        Self {
+            inner: ArcSwap::new(Arc::new(SubscriptionTable::empty())),
+        }
+    }
+
+    /// Atomic load of the current table snapshot.
+    ///
+    /// Returns a guard that derefs to `Arc<SubscriptionTable>`.
+    /// The guard keeps the snapshot alive until dropped.
+    #[inline]
+    pub fn load(&self) -> arc_swap::Guard<Arc<SubscriptionTable>> {
+        self.inner.load()
+    }
+
+    /// Atomically swap in a new table snapshot.
+    ///
+    /// Returns the previous snapshot (dropped when refcount reaches 0).
+    pub fn swap(&self, new_table: SubscriptionTable) -> Arc<SubscriptionTable> {
+        self.inner.swap(Arc::new(new_table))
+    }
+
+    /// Current table version.
+    pub fn current_version(&self) -> u64 {
+        self.inner.load().version
+    }
+}
+
+impl Default for SubscriptionTableHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}

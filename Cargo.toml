@@ -1,6 +1,62 @@
 [package]
-name = "SFU-cluster"
+name = "sfu-cluster"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "sfu-cluster"
+path = "src/main.rs"
+
+[[bin]]
+name = "policy-executor"
+path = "src/bin/policy_executor.rs"
+
 [dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# gRPC
+tonic = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+
+# QUIC relay
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# Raft consensus
+openraft = { version = "0.10.0-alpha.17", features = ["serde"] }
+
+# Configuration
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# RCU for SubscriptionTable
+arc-swap = "1"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Observability
+prometheus = "0.13"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Crypto (SRTP)
+ring = "0.17"
+
+# Bytes
+bytes = "1"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Async traits
+async-trait = "0.1"
+
+# Collections
+dashmap = "6"
+
+[build-dependencies]
+tonic-build = "0.12"

@@ -1,0 +1,77 @@
+# SFU Cluster Platform — Default Configuration
+# See docs/architecture.md § Configuration Reference for full details.
+
+[node]
+node_id = "sfu-1"
+role = "full"                         # gateway | node | control | full
+advertise_addr = "0.0.0.0:4443"
+region = "us-east-1"
+data_center = "dc-1"
+
+[ice]
+stun_servers = ["stun:stun.l.google.com:19302"]
+turn_servers = []
+udp_port_range = [10000, 20000]
+
+[dtls]
+certificate_path = "certs/dtls.crt"
+private_key_path = "certs/dtls.key"
+fingerprint_algorithm = "sha-256"
+
+[relay]
+quic_port = 4444
+max_streams_per_connection = 256
+cc_algorithm = "bbr"                  # bbr | cubic
+idle_timeout_secs = 30
+renewal_interval_secs = 10
+
+[control_plane]
+endpoint = "127.0.0.1:5000"
+heartbeat_interval_ms = 1000
+subscription_table_update_timeout_ms = 500
+
+[state_store]
+raft_peers = ["127.0.0.1:6000"]
+gossip_peers = ["127.0.0.1:7000"]
+gossip_fanout = 3
+hot_tier_ttl_ms = 5000
+
+[policy_executor]
+endpoint = "127.0.0.1:50051"
+timeout_ms = 50
+fallback = "last_good"                # last_good | builtin_default
+audit_sample_pct = 10
+
+[room]
+default_placement_strategy = "co_location"   # co_location | geo_aware | policy
+co_location_threshold = 8
+
+[forwarding]
+nack_buffer_ms = 200
+nack_buffer_packets = 2048
+jitter_buffer_ms = 0                  # 0 = disabled
+max_srtp_sessions = 2000
+max_ssrc_remap_entries = 10000
+pli_interval_ms = 500
+fir_interval_ms = 2000
+twcc_feedback_interval_ms = 100
+
+[rebalancing]
+cpu_threshold_pct = 85
+trigger_window_secs = 30
+max_migration_pct = 20
+wave_interval_secs = 5
+max_concurrent_migrations_pct = 10
+
+[gateway]
+websocket_port = 8080
+grpc_port = 8081
+
+[gateway.rate_limit]
+join_per_room_per_sec = 10
+ice_candidates_per_sec = 20
+max_connections_per_ip = 100
+
+[observability]
+metrics_addr = "0.0.0.0:9090"
+log_level = "info"
