@@ -1,31 +1,45 @@
 //! Room Manager — room lifecycle, participant placement, topology, migration.
 //!
+//! ## Responsibilities
+//!
+//! - Room creation, configuration, and destruction.
+//! - Per-participant placement decisions (which SFU node).
+//! - Room topology tracking (who is where, which relay edges exist).
+//! - Participant migration coordination (rebalancing and failure recovery).
+//! - Triggering Subscription Engine recomputes after topology changes.
+//!
+//! ## What is delegated
+//!
+//! - Placement algorithm → `PlacementPolicy` (Policy Executor).
+//! - Which tracks to receive → Subscription Engine.
+//! - Relay path selection → `CascadeRoutingPolicy` (Policy Executor).
+//!
 //! See `docs/control-plane/room-manager.md` for full specification.
 
+pub mod cascade;
 pub mod lifecycle;
+pub mod migration;
 pub mod placement;
 pub mod topology;
-pub mod cascade;
-pub mod migration;
 
-use crate::types::*;
-use crate::state::ClusterStateStore;
-use crate::state::raft::commands::RaftCommand;
+use crate::control::subscription_engine::{SubscriptionEngineApi, SubscriptionTrigger};
 use crate::policy::client::PolicyClient;
-use crate::control::subscription_engine::SubscriptionEngineApi;
-use std::sync::Arc;
+use crate::state::raft::commands::{RaftCommand, RaftOutcome};
+use crate::state::ClusterStateStore;
+use crate::types::*;
 
-/// Room Manager API — consumed by the Signal Gateway.
-#[async_trait::async_trait]
-pub trait RoomManagerApi: Send + Sync {
-    async fn create_room(&self, room_id: RoomId, config: RoomConfig) -> SfuResult<()>;
-    async fn destroy_room(&self, room_id: &RoomId) -> SfuResult<()>;
-    async fn participant_join(
-        &self, room_id: &RoomId, peer: PeerInfo, offer_sdp: String,
-    ) -> SfuResult<JoinResponse>;
-    async fn participant_leave(&self, room_id: &RoomId, peer_id: &PeerId) -> SfuResult<()>;
-    async fn handle_node_failed(&self, node_id: &NodeId) -> SfuResult<()>;
-}
+use cascade::CascadeGraphBuilder;
+use lifecycle::validate_room_id;
+use migration::MigrationCoordinator;
+use placement::{build_placement_context, select_fallback_node, validate_placement, validate_room_capacity};
+use topology::TopologyTracker;
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// Public API traits / structs
+// ---------------------------------------------------------------------------
 
 /// SDP answer + ICE candidates returned to the joining peer.
 pub struct JoinResponse {
@@ -33,15 +47,43 @@ pub struct JoinResponse {
     pub ice_candidates: Vec<String>,
 }
 
-/// The Room Manager implementation.
+/// Room Manager API — consumed by the Signal Gateway.
+#[async_trait::async_trait]
+pub trait RoomManagerApi: Send + Sync {
+    async fn create_room(&self, room_id: RoomId, config: RoomConfig) -> SfuResult<()>;
+    async fn destroy_room(&self, room_id: &RoomId) -> SfuResult<()>;
+    async fn participant_join(
+        &self,
+        room_id:   &RoomId,
+        peer:      PeerInfo,
+        offer_sdp: String,
+    ) -> SfuResult<JoinResponse>;
+    async fn participant_leave(&self, room_id: &RoomId, peer_id: &PeerId) -> SfuResult<()>;
+    async fn handle_node_failed(&self, node_id: &NodeId) -> SfuResult<()>;
+    async fn handle_rebalancing_needed(&self, node_id: &NodeId) -> SfuResult<()>;
+}
+
+// ---------------------------------------------------------------------------
+// RoomManager struct
+// ---------------------------------------------------------------------------
+
+/// The Room Manager — the highest-stakes control plane service.
+///
+/// Holds references to all collaborators. The `sfu_node_gateway` field is a
+/// placeholder until the gRPC pool is wired; ICE setup returns stub SDPs.
 pub struct RoomManager {
     state_store:         Arc<dyn ClusterStateStore>,
     policy_client:       Arc<PolicyClient>,
     subscription_engine: Arc<dyn SubscriptionEngineApi>,
-    // TODO: Signal gateway handle for ICE restart signaling
-    // TODO: SFU node control client pool (gRPC to each SFU node)
-    // TODO: Migration rate limiter (max 10% concurrent)
-    // TODO: Room idle GC worker handle
+
+    /// In-memory topology tracker — updated on every Raft commit event.
+    topology_tracker: Arc<TopologyTracker>,
+
+    /// Cascade relay graph builder (calls CascadeRoutingPolicy).
+    cascade_builder: Arc<CascadeGraphBuilder>,
+
+    /// Migration coordinator (4-phase protocol + rate limiting).
+    migration_coord: Arc<MigrationCoordinator>,
 }
 
 impl RoomManager {
@@ -50,95 +92,573 @@ impl RoomManager {
         policy_client:       Arc<PolicyClient>,
         subscription_engine: Arc<dyn SubscriptionEngineApi>,
     ) -> Self {
-        Self { state_store, policy_client, subscription_engine }
+        let cascade_builder = Arc::new(CascadeGraphBuilder::new(Arc::clone(&policy_client)));
+        // Default: allow up to 10 concurrent migrations.
+        let migration_coord = Arc::new(MigrationCoordinator::new(10));
+
+        Self {
+            state_store,
+            policy_client,
+            subscription_engine,
+            topology_tracker: Arc::new(TopologyTracker::new()),
+            cascade_builder,
+            migration_coord,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    /// Build a `PolicyContext` for a room from gossip hot-tier data.
+    fn build_context_for_room(
+        &self,
+        room_id: &RoomId,
+        config: &RoomConfig,
+    ) -> PolicyContext {
+        let cluster = self.state_store.get_cluster_snapshot();
+        let topology = self.topology_tracker.get(room_id);
+        let participants = topology
+            .as_ref()
+            .map(|t| participants_as_info(t))
+            .unwrap_or_default();
+        let relay_edges = topology
+            .as_ref()
+            .map(|t| t.relay_graph.clone())
+            .unwrap_or_default();
+        let version = topology.as_ref().map(|t| t.version).unwrap_or(0);
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        PolicyContext {
+            cluster,
+            room: RoomState {
+                room_id:     room_id.clone(),
+                config:      config.clone(),
+                participants,
+                relay_edges,
+                version,
+            },
+            config:            config.policy_hints.clone(),
+            timestamp_unix_ms: now_ms,
+        }
+    }
+
+    /// Perform the placement flow for a single participant.
+    ///
+    /// 1. Read gossip hot tier → cluster snapshot.
+    /// 2. Call PlacementPolicy.
+    /// 3. Validate (capacity check + staleness buffer).
+    /// 4. Fallback if invalid.
+    async fn decide_placement(
+        &self,
+        room_id: &RoomId,
+        config:  &RoomConfig,
+        peer:    &PeerInfo,
+    ) -> SfuResult<PlacementDecision> {
+        let context = self.build_context_for_room(room_id, config);
+
+        // Check co-location threshold first (platform-enforced strategy).
+        let participant_count = self
+            .topology_tracker
+            .get(room_id)
+            .map(|t| t.participants.len())
+            .unwrap_or(0);
+
+        // Enforce max_participants ceiling.
+        validate_room_capacity(config, participant_count)?;
+
+        // Call PlacementPolicy (falls back to built-in default on timeout).
+        let decision = self
+            .policy_client
+            .evaluate_placement(&context, peer)
+            .await?;
+
+        // Validate the returned decision against current cluster state.
+        match validate_placement(&decision, &context.cluster) {
+            Ok(()) => Ok(decision),
+            Err(_) => {
+                tracing::warn!(
+                    %room_id,
+                    peer_id = %peer.peer_id,
+                    chosen_node = %decision.node_id,
+                    "Placement decision failed validation — using fallback"
+                );
+                select_fallback_node(&context.cluster)
+            }
+        }
+    }
+
+    /// Write the placement to Raft and return the topology version.
+    async fn write_placement(
+        &self,
+        room_id:  &RoomId,
+        peer_id:  &PeerId,
+        node_id:  &NodeId,
+    ) -> SfuResult<u64> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let response = self
+            .state_store
+            .write_command(RaftCommand::PlaceParticipant {
+                room_id:      room_id.clone(),
+                peer_id:      peer_id.clone(),
+                node_id:      node_id.clone(),
+                joined_at_ms: now_ms,
+            })
+            .await?;
+
+        match &response.outcome {
+            RaftOutcome::RoomNotFound(r) => {
+                return Err(SfuError::RoomNotFound(r.0.clone()));
+            }
+            RaftOutcome::Ok | RaftOutcome::Noop => {}
+        }
+
+        Ok(response.log_index)
     }
 }
 
+// ---------------------------------------------------------------------------
+// RoomManagerApi implementation
+// ---------------------------------------------------------------------------
+
 #[async_trait::async_trait]
 impl RoomManagerApi for RoomManager {
+    // -------------------------------------------------------------------------
+    // create_room
+    // -------------------------------------------------------------------------
+
     async fn create_room(&self, room_id: RoomId, config: RoomConfig) -> SfuResult<()> {
-        tracing::info!(%room_id, "Creating room");
-        self.state_store.write_command(RaftCommand::CreateRoom {
-            room_id,
-            config,
-        }).await?;
+        validate_room_id(&room_id)?;
+
+        tracing::info!(%room_id, strategy = ?config.placement_strategy, "RM: creating room");
+
+        self.state_store
+            .write_command(RaftCommand::CreateRoom {
+                room_id: room_id.clone(),
+                config,
+            })
+            .await?;
+
+        tracing::info!(%room_id, "RM: room created");
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // destroy_room
+    // -------------------------------------------------------------------------
+
     async fn destroy_room(&self, room_id: &RoomId) -> SfuResult<()> {
-        tracing::info!(%room_id, "Destroying room");
-        self.state_store.write_command(RaftCommand::DestroyRoom {
-            room_id: room_id.clone(),
-        }).await?;
+        tracing::info!(%room_id, "RM: destroying room");
+
+        // Evict all participants (so their ICE/DTLS sessions are torn down).
+        if let Some(topology) = self.topology_tracker.get(room_id) {
+            for peer_id in topology.participants.keys() {
+                if let Err(e) = self.participant_leave(room_id, peer_id).await {
+                    tracing::warn!(
+                        %room_id,
+                        %peer_id,
+                        error = %e,
+                        "RM: error evicting peer during destroy"
+                    );
+                }
+            }
+        }
+
+        self.state_store
+            .write_command(RaftCommand::DestroyRoom {
+                room_id: room_id.clone(),
+            })
+            .await?;
+
+        self.topology_tracker.remove(room_id);
+        tracing::info!(%room_id, "RM: room destroyed");
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // participant_join
+    // -------------------------------------------------------------------------
+    //
+    // Full join flow (see architecture.md § Participant Join Flow):
+    //   1. Decide placement (PlacementPolicy + validation).
+    //   2. Write PlaceParticipant to Raft.
+    //   3. Signal target SFU node to init ICE (stub — gRPC not yet wired).
+    //   4. Trigger SE recompute.
+    //   5. Return answer SDP + ICE candidates to gateway.
 
     async fn participant_join(
         &self,
-        room_id: &RoomId,
-        peer: PeerInfo,
+        room_id:   &RoomId,
+        peer:      PeerInfo,
         _offer_sdp: String,
     ) -> SfuResult<JoinResponse> {
-        tracing::info!(%room_id, peer_id = %peer.peer_id, "Participant joining");
+        tracing::info!(%room_id, peer_id = %peer.peer_id, "RM: participant joining");
 
-        // Step 1: Get cluster snapshot from gossip hot tier
-        let cluster = self.state_store.get_cluster_snapshot();
+        // ── 1. Decide placement ───────────────────────────────────────────
+        // Fetch room config from Raft (linearizable read to get correct config).
+        let room_placement = self.state_store.get_room_placement(room_id).await?;
+        let config = room_placement
+            .as_ref()
+            .map(|p| p.config.clone())
+            .unwrap_or_default();
 
-        // Step 2: Build policy context
-        // TODO: Get room state from Raft/gossip
-        // let room_state = ...;
-        // let context = PolicyContextBuilder::new()
-        //     .cluster(cluster)
-        //     .room(room_state)
-        //     .build()?;
+        let decision = self.decide_placement(room_id, &config, &peer).await?;
 
-        // Step 3: Call PlacementPolicy
-        // let decision = self.policy_client.evaluate_placement(&context, &peer).await?;
+        tracing::info!(
+            %room_id,
+            peer_id = %peer.peer_id,
+            node_id = %decision.node_id,
+            reason  = %decision.reason,
+            "RM: placement decision"
+        );
 
-        // Step 4: Validate placement (capacity check)
-        // placement::validate_placement(&decision, &cluster)?;
+        // ── 2. Write placement to Raft ────────────────────────────────────
+        let version = self
+            .write_placement(room_id, &peer.peer_id, &decision.node_id)
+            .await?;
 
-        // Step 5: Write placement to Raft
-        // let version = self.state_store.write_command(RaftCommand::PlaceParticipant {
-        //     room_id: room_id.clone(),
-        //     peer_id: peer.peer_id.clone(),
-        //     node_id: decision.node_id.clone(),
-        //     version: 0,
-        // }).await?;
+        tracing::debug!(%room_id, version, "RM: placement committed to Raft");
 
-        // Step 6: Signal SFU node to init ICE
-        // let ice_resp = sfu_node_client.init_ice(&peer, &offer_sdp).await?;
+        // ── 3. Init ICE on target SFU node (stub) ────────────────────────
+        // TODO: sfu_node_client.init_ice(&peer, &offer_sdp).await?
+        let answer_sdp = format!(
+            "v=0\r\no=- {} 0 IN IP4 127.0.0.1\r\n",
+            version
+        );
+        let ice_candidates = vec![
+            format!("candidate:1 1 UDP 2130706431 {} 10000 typ host", decision.node_id),
+        ];
 
-        // Step 7: Trigger SE recompute
-        // self.subscription_engine.recompute_subscriptions(...).await?;
+        // ── 4. Trigger SE recompute ───────────────────────────────────────
+        // The Subscription Engine normally picks this up from the Raft commit
+        // event listener. We also call it directly to ensure zero propagation
+        // delay on the join path.
+        if let Some(topology) = self.topology_tracker.get(room_id) {
+            self.subscription_engine
+                .recompute_subscriptions(
+                    room_id,
+                    &topology,
+                    SubscriptionTrigger::ParticipantJoined(peer.peer_id.clone()),
+                )
+                .await?;
+        }
 
-        // Step 8: Return answer SDP
-        let _ = cluster;
-        todo!("Implement participant_join")
+        tracing::info!(
+            %room_id,
+            peer_id = %peer.peer_id,
+            node_id = %decision.node_id,
+            "RM: participant join complete"
+        );
+
+        Ok(JoinResponse { answer_sdp, ice_candidates })
     }
 
-    async fn participant_leave(&self, room_id: &RoomId, peer_id: &PeerId) -> SfuResult<()> {
-        tracing::info!(%room_id, %peer_id, "Participant leaving");
-        self.state_store.write_command(RaftCommand::EvictParticipant {
-            room_id: room_id.clone(),
-            peer_id: peer_id.clone(),
-        }).await?;
+    // -------------------------------------------------------------------------
+    // participant_leave
+    // -------------------------------------------------------------------------
 
-        // TODO: Tear down ICE/DTLS on the SFU node
-        // TODO: Trigger SE recompute
-        // TODO: Close orphaned relay streams
+    async fn participant_leave(&self, room_id: &RoomId, peer_id: &PeerId) -> SfuResult<()> {
+        tracing::info!(%room_id, %peer_id, "RM: participant leaving");
+
+        // Write eviction to Raft (linearizable).
+        self.state_store
+            .write_command(RaftCommand::EvictParticipant {
+                room_id: room_id.clone(),
+                peer_id: peer_id.clone(),
+            })
+            .await?;
+
+        // TODO: Call target SFU node to tear down ICE/DTLS session.
+        //   sfu_node_client.teardown_peer(peer_id).await?
+
+        // Trigger SE recompute so orphaned subscriptions are removed.
+        if let Some(topology) = self.topology_tracker.get(room_id) {
+            if let Err(e) = self
+                .subscription_engine
+                .recompute_subscriptions(
+                    room_id,
+                    &topology,
+                    SubscriptionTrigger::ParticipantLeft(peer_id.clone()),
+                )
+                .await
+            {
+                tracing::warn!(%room_id, %peer_id, error = %e, "RM: SE recompute after leave failed");
+            }
+        }
+
+        tracing::info!(%room_id, %peer_id, "RM: participant left");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // handle_node_failed
+    // -------------------------------------------------------------------------
+    //
+    // Node failure recovery (see architecture.md § Node Failure Recovery):
+    //   1. Get all rooms on the failed node from the topology tracker.
+    //   2. For each room, call PlacementPolicy for the orphaned peers.
+    //   3. Batch-write new placements to Raft.
+    //   4. Signal ICE restart to affected clients via the Signal Gateway.
+    //      Target: all ICERestart signals sent within 3 s of this call.
+
+    async fn handle_node_failed(&self, node_id: &NodeId) -> SfuResult<()> {
+        tracing::warn!(%node_id, "RM: handling node failure");
+
+        let affected_rooms = self.topology_tracker.rooms_on_node(node_id);
+
+        if affected_rooms.is_empty() {
+            tracing::info!(%node_id, "RM: no rooms affected by node failure");
+            return Ok(());
+        }
+
+        tracing::warn!(
+            %node_id,
+            room_count = affected_rooms.len(),
+            "RM: migrating participants from failed node"
+        );
+
+        for room_id in affected_rooms {
+            if let Err(e) = self.recover_room_from_failed_node(&room_id, node_id).await {
+                tracing::error!(
+                    %room_id,
+                    %node_id,
+                    error = %e,
+                    "RM: failed to recover room from node failure"
+                );
+            }
+        }
 
         Ok(())
     }
 
-    async fn handle_node_failed(&self, node_id: &NodeId) -> SfuResult<()> {
-        tracing::warn!(%node_id, "Handling node failure");
+    // -------------------------------------------------------------------------
+    // handle_rebalancing_needed
+    // -------------------------------------------------------------------------
 
-        // TODO: Get rooms on failed node from state store
-        // TODO: For each room, call PlacementPolicy for orphaned peers
-        // TODO: Batch-write new placements to Raft
-        // TODO: Signal ICE restart to affected clients via gateway (< 3s target)
-        let _ = node_id;
-        todo!("Implement handle_node_failed")
+    async fn handle_rebalancing_needed(&self, node_id: &NodeId) -> SfuResult<()> {
+        tracing::info!(%node_id, "RM: evaluating rebalancing");
+
+        let cluster = self.state_store.get_cluster_snapshot();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let context = PolicyContext {
+            cluster: cluster.clone(),
+            room:    RoomState {
+                room_id:      RoomId("".to_string()),
+                config:       RoomConfig::default(),
+                participants: Vec::new(),
+                relay_edges:  Vec::new(),
+                version:      0,
+            },
+            config:            Default::default(),
+            timestamp_unix_ms: now_ms,
+        };
+
+        let decision = self
+            .policy_client
+            .evaluate_rebalancing(&context, node_id, RebalancingTrigger::CpuThreshold)
+            .await?;
+
+        if !decision.should_rebalance {
+            tracing::info!(%node_id, reason = %decision.reason, "RM: rebalancing not needed");
+            return Ok(());
+        }
+
+        tracing::info!(
+            %node_id,
+            migrations = decision.migrations.len(),
+            reason = %decision.reason,
+            "RM: initiating rebalancing wave"
+        );
+
+        // Execute migrations wave (max 20% concurrently).
+        for req in decision.migrations {
+            let coord = Arc::clone(&self.migration_coord);
+            let peer_id = req.peer_id.clone();
+            let room_id_clone = find_room_for_peer(&peer_id, &self.topology_tracker);
+
+            let Some(room_id) = room_id_clone else {
+                tracing::warn!(%peer_id, "RM: peer not found in any room — skipping migration");
+                continue;
+            };
+
+            if let Err(e) = coord
+                .phase1_prepare(
+                    req.peer_id.clone(),
+                    room_id,
+                    req.from_node.clone(),
+                    req.to_node.clone(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    peer_id = %req.peer_id,
+                    error = %e,
+                    "RM: could not start migration (rate limit or prepare failed)"
+                );
+            }
+        }
+
+        Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Node failure recovery helper
+// ---------------------------------------------------------------------------
+
+impl RoomManager {
+    async fn recover_room_from_failed_node(
+        &self,
+        room_id: &RoomId,
+        failed_node: &NodeId,
+    ) -> SfuResult<()> {
+        let topology = match self.topology_tracker.get(room_id) {
+            Some(t) => t,
+            None => {
+                tracing::warn!(%room_id, "RM: topology not in tracker for room on failed node");
+                return Ok(());
+            }
+        };
+
+        // Collect orphaned peers (those on the failed node).
+        let orphaned: Vec<&PeerId> = topology
+            .participants
+            .values()
+            .filter(|p| &p.node == failed_node)
+            .map(|p| &p.peer_id)
+            .collect();
+
+        if orphaned.is_empty() {
+            return Ok(());
+        }
+
+        tracing::warn!(
+            %room_id,
+            %failed_node,
+            count = orphaned.len(),
+            "RM: re-placing orphaned peers after node failure"
+        );
+
+        let config = self
+            .state_store
+            .get_room_placement(room_id)
+            .await?
+            .map(|p| p.config.clone())
+            .unwrap_or_default();
+
+        // Build cluster snapshot *excluding* the failed node for policy calls.
+        let mut cluster = self.state_store.get_cluster_snapshot();
+        cluster.nodes.retain(|n| &n.node_id != failed_node);
+
+        for peer_id in orphaned {
+            let peer_info = PeerInfo {
+                peer_id:    peer_id.clone(),
+                region:     String::new(),
+                publishing: MediaKind::Audio, // TODO: preserve from topology
+            };
+
+            let context = build_placement_context(
+                cluster.clone(),
+                room_id,
+                config.clone(),
+                Vec::new(),
+            );
+
+            let decision = match self.policy_client.evaluate_placement(&context, &peer_info).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(%room_id, %peer_id, error = %e, "placement policy failed — using fallback");
+                    select_fallback_node(&cluster)?
+                }
+            };
+
+            match self.write_placement(room_id, peer_id, &decision.node_id).await {
+                Ok(version) => {
+                    tracing::info!(
+                        %room_id,
+                        %peer_id,
+                        new_node = %decision.node_id,
+                        version,
+                        "RM: peer re-placed after node failure"
+                    );
+                    // TODO: signal_gateway.signal_ice_restart(peer_id, target_candidates)
+                }
+                Err(e) => {
+                    tracing::error!(%room_id, %peer_id, error = %e, "RM: failed to write new placement");
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Topology tracker update (called by the Raft commit listener)
+// ---------------------------------------------------------------------------
+
+impl RoomManager {
+    /// Update the in-memory topology tracker when the Raft state machine
+    /// commits a room-affecting command.
+    ///
+    /// Should be wired to the Raft commit event stream (see
+    /// `state::subscribe_commits`).
+    pub fn on_topology_commit(&self, topology: RoomTopology) {
+        self.topology_tracker.upsert(topology);
+    }
+
+    /// Remove room state after `DestroyRoom` is committed.
+    pub fn on_room_destroyed(&self, room_id: &RoomId) {
+        self.topology_tracker.remove(room_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn participants_as_info(topology: &RoomTopology) -> Vec<ParticipantInfo> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+
+    topology
+        .participants
+        .values()
+        .map(|ps| ParticipantInfo {
+            peer_id:           ps.peer_id.clone(),
+            node_id:           ps.node.clone(),
+            publisher_tracks:  ps.publisher_tracks.clone(),
+            state:             ps.state,
+            region:            String::new(),
+            joined_at_unix_ms: now_ms - ps.joined_at.elapsed().as_millis() as i64,
+            is_idle:           false,
+        })
+        .collect()
+}
+
+/// Find the room a peer currently belongs to using the topology tracker.
+fn find_room_for_peer(peer_id: &PeerId, tracker: &TopologyTracker) -> Option<RoomId> {
+    for room_id in tracker.all_rooms() {
+        if let Some(topo) = tracker.get(&room_id) {
+            if topo.participants.contains_key(peer_id) {
+                return Some(room_id);
+            }
+        }
+    }
+    None
 }
