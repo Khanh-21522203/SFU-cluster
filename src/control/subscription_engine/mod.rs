@@ -353,7 +353,7 @@ impl SubscriptionEngineApi for SubscriptionEngine {
     /// 2. Call `SubscriptionPolicy` per subscriber.
     /// 3. Diff new plan against cached plan; update cache.
     /// 4. Aggregate all plans into per-node `SubscriptionTable`s.
-    /// 5. Push tables to SFU nodes (gRPC — logged as stub).
+    /// 5. Push tables to SFU nodes via `SfuNodeControl::SetSubscriptionTable` gRPC.
     /// 6. Compute relay demand diff → open/close relay streams.
     async fn recompute_subscriptions(
         &self,

@@ -295,7 +295,7 @@ impl RoomManagerApi for RoomManager {
     // Full join flow (see architecture.md § Participant Join Flow):
     //   1. Decide placement (PlacementPolicy + validation).
     //   2. Write PlaceParticipant to Raft.
-    //   3. Signal target SFU node to init ICE (stub — gRPC not yet wired).
+    //   3. Call InitIce on target SFU node via SfuNodeControl gRPC.
     //   4. Trigger SE recompute.
     //   5. Return answer SDP + ICE candidates to gateway.
 
@@ -406,8 +406,8 @@ impl RoomManagerApi for RoomManager {
             })
             .await?;
 
-        // TODO: Call target SFU node to tear down ICE/DTLS session.
-        //   sfu_node_client.teardown_peer(peer_id).await?
+        // Teardown is in the topology block below (after SE recompute)
+        // so we know the peer's node_id from the pre-eviction topology snapshot.
 
         // Trigger SE recompute so orphaned subscriptions are removed.
         if let Some(topology) = self.topology_tracker.get(room_id) {
