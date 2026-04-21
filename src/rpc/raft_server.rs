@@ -5,13 +5,16 @@
 //!
 //! # Wiring
 //!
-//! ```rust
+//! ```rust,no_run
 //! use sfu_cluster::rpc::raft_server::RaftRpcServer;
 //! use sfu_cluster::rpc::raft_proto::raft_service_server::RaftServiceServer;
 //!
+//! // `raft` and `addr` are injected at startup by main.rs.
+//! # let raft = unimplemented!();
+//! # let addr: std::net::SocketAddr = "0.0.0.0:5051".parse().unwrap();
 //! tonic::transport::Server::builder()
 //!     .add_service(RaftServiceServer::new(RaftRpcServer::new(raft)))
-//!     .serve(addr).await?;
+//!     .serve(addr);
 //! ```
 
 use crate::rpc::{raft_codec as codec, raft_proto as proto};

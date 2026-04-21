@@ -64,6 +64,7 @@ dashmap = "6"
 
 # Durable embedded key-value store (Raft WAL log — Phase 2)
 redb = "2"
+rcgen = { version = "0.13", features = ["ring"] }
 
 [build-dependencies]
 tonic-build = "0.12"

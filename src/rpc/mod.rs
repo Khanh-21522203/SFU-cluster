@@ -8,14 +8,19 @@
 //!
 //! # Usage
 //!
-//! ```
+//! ```rust,no_run
 //! use sfu_cluster::rpc::raft_server::RaftRpcServer;
 //! use sfu_cluster::rpc::raft_proto::raft_service_server::RaftServiceServer;
 //!
-//! let server = RaftRpcServer::new(raft_handle);
-//! tonic::transport::Server::builder()
-//!     .add_service(RaftServiceServer::new(server))
-//!     .serve(addr).await?;
+//! // `raft_handle` and `addr` are provided by main.rs at startup.
+//! async fn wire(raft_handle: sfu_cluster::state::raft::SfuRaft,
+//!               addr: std::net::SocketAddr) -> anyhow::Result<()> {
+//!     let server = RaftRpcServer::new(raft_handle);
+//!     tonic::transport::Server::builder()
+//!         .add_service(RaftServiceServer::new(server))
+//!         .serve(addr).await?;
+//!     Ok(())
+//! }
 //! ```
 
 /// Generated types from `proto/raft.proto`.

@@ -16,12 +16,22 @@ pub mod stream;
 pub mod framing;
 pub mod backpressure;
 pub mod health;
+pub mod tls;
 
-pub use connection::{RelayConnectionManager, RelayStreamId};
+pub use connection::RelayConnectionManager;
 pub use framing::{RelayPacketHeader, RelayPacket};
+pub use health::run_health_checker;
+pub use tls::ClusterCert;
 
 use crate::types::{NodeId, PeerId, SfuResult};
 use tokio::sync::broadcast;
+
+/// Unique identifier for an active relay stream (target node + SSRC).
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+pub struct RelayStreamId {
+    pub target_node: NodeId,
+    pub ssrc:        u32,
+}
 
 /// Events emitted by the relay layer for the control plane to observe.
 #[derive(Debug, Clone)]
