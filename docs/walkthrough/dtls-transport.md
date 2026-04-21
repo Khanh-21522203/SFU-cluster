@@ -13,6 +13,7 @@ pipeline integration and cross-node relay routing. All 100 tests pass.
 |-----|-------|
 | `44cc868` | `feat: WebRTC transport (ICE/DTLS) + cross-node relay routing` |
 | `bb8b622` | `feat: wire ICE/DTLS transport into forwarding pipeline` |
+| `9f460c3` | `docs: add DTLS transport implementation walkthrough` |
 
 ---
 
