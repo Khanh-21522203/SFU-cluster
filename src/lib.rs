@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod state;
 pub mod forwarding;
 pub mod relay;
+pub mod transport;
 pub mod policy;
 pub mod control;
 pub mod gateway;

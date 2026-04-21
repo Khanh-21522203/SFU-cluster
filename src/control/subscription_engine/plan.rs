@@ -47,6 +47,13 @@ pub fn aggregate_to_tables(
         .map(|(pid, ps)| (pid, &ps.node))
         .collect();
 
+    // publisher_id → node_id
+    let publisher_nodes: HashMap<&PeerId, &NodeId> = topology
+        .participants
+        .iter()
+        .map(|(pid, ps)| (pid, &ps.node))
+        .collect();
+
     // publisher_id → Vec<TrackInfo>
     let publisher_tracks: HashMap<&PeerId, &[TrackInfo]> = topology
         .participants
@@ -70,7 +77,6 @@ pub fn aggregate_to_tables(
             }
         };
 
-        let ssrc_map = node_tables.entry(sub_node.clone()).or_default();
 
         for entry in &plan.entries {
             if !entry.active {
@@ -98,21 +104,88 @@ pub fn aggregate_to_tables(
                 }
             };
 
-            // Build the EgressEntry for this subscriber.
-            let egress = EgressEntry {
-                subscriber_id:    plan.subscriber_id.clone(),
-                transport_key:    TransportKey(0), // TODO: resolve from SFU node session pool
-                simulcast_config: entry.max_layer,
-                max_bitrate_kbps: 0,               // TODO: derive from LayerConfig
-                active:           entry.active,
-                ssrc_remap:       ssrc,             // SSRC rewriting handled by SFU node
-                // TODO(dtls): populated by the ICE/DTLS task once transport is established.
-                peer_addr:        None,
-                // TODO(relay): set to Some(target_node) when subscriber is on a remote node.
-                relay_node:       None,
-            };
+            // Determine the publisher's node to detect cross-node subscriptions.
+            let pub_node = publisher_nodes.get(&entry.publisher_id).copied();
+            let is_cross_node = pub_node
+                .map(|pn| pn != &sub_node)
+                .unwrap_or(false);
 
-            ssrc_map.entry(ssrc).or_default().push(egress);
+            if is_cross_node {
+                // ── Cross-node: subscriber on sub_node, publisher on pub_node ──
+                //
+                // 1. Add a RELAY entry to the publisher's node table so it
+                //    forwards SSRC → sub_node via the relay egress path.
+                // 2. Add a LOCAL entry to the subscriber's node table so it
+                //    delivers from relay ingress → subscriber's UDP address.
+
+                // Relay entry (publisher side).
+                let relay_entry = EgressEntry {
+                    subscriber_id:    plan.subscriber_id.clone(),
+                    transport_key:    TransportKey(0), // resolved by publisher node
+                    simulcast_config: entry.max_layer,
+                    max_bitrate_kbps: 0,
+                    active:           entry.active,
+                    ssrc_remap:       ssrc,
+                    peer_addr:        None,
+                    // Route to the subscriber's node via relay.
+                    relay_node:       Some(sub_node.clone()),
+                };
+                if let Some(pub_node_id) = pub_node {
+                    node_tables
+                        .entry(pub_node_id.clone())
+                        .or_default()
+                        .entry(ssrc)
+                        .or_default()
+                        .push(relay_entry);
+                }
+
+                // Local delivery entry (subscriber side — from relay ingress).
+                let local_entry = EgressEntry {
+                    subscriber_id:    plan.subscriber_id.clone(),
+                    transport_key:    TransportKey(0),
+                    simulcast_config: entry.max_layer,
+                    max_bitrate_kbps: 0,
+                    active:           entry.active,
+                    ssrc_remap:       ssrc,
+                    // Delivered via local UDP once DTLS establishes on sub_node.
+                    peer_addr:        None, // TODO(dtls): set by ICE/DTLS task on sub_node
+                    relay_node:       None,
+                };
+                node_tables
+                    .entry(sub_node.clone())
+                    .or_default()
+                    .entry(ssrc)
+                    .or_default()
+                    .push(local_entry);
+
+                tracing::debug!(
+                    subscriber_id = %plan.subscriber_id,
+                    publisher_id  = %entry.publisher_id,
+                    ssrc,
+                    publisher_node = %pub_node.unwrap(),
+                    subscriber_node = %sub_node,
+                    "aggregate_to_tables: cross-node subscription — relay entry added"
+                );
+            } else {
+                // ── Same-node: direct local UDP delivery ──
+                let egress = EgressEntry {
+                    subscriber_id:    plan.subscriber_id.clone(),
+                    transport_key:    TransportKey(0),
+                    simulcast_config: entry.max_layer,
+                    max_bitrate_kbps: 0,
+                    active:           entry.active,
+                    ssrc_remap:       ssrc,
+                    // TODO(dtls): populated by the ICE/DTLS task once transport is established.
+                    peer_addr:        None,
+                    relay_node:       None,
+                };
+                node_tables
+                    .entry(sub_node.clone())
+                    .or_default()
+                    .entry(ssrc)
+                    .or_default()
+                    .push(egress);
+            }
         }
     }
 
