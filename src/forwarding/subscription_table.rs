@@ -127,6 +127,35 @@ impl SubscriptionTableHandle {
     pub fn current_version(&self) -> u64 {
         self.inner.load().version
     }
+
+    /// Update `peer_addr` for every `EgressEntry` whose `transport_key` matches.
+    ///
+    /// Called by the transport event handler when `TransportEvent::PeerAddrResolved`
+    /// is received.  Atomically swaps in a new table snapshot with the updated address.
+    pub fn update_peer_addr(&self, transport_key: TransportKey, peer_addr: SocketAddr) {
+        let current  = self.inner.load();
+        let mut entries = current.entries.clone();
+        let mut updated = false;
+        for egress_list in entries.values_mut() {
+            for e in egress_list.iter_mut() {
+                if e.transport_key == transport_key {
+                    e.peer_addr = Some(peer_addr);
+                    updated     = true;
+                }
+            }
+        }
+        if updated {
+            self.inner.swap(Arc::new(SubscriptionTable {
+                version: current.version + 1,
+                entries,
+            }));
+            tracing::debug!(
+                transport_key = transport_key.0,
+                %peer_addr,
+                "SubscriptionTable: peer_addr updated"
+            );
+        }
+    }
 }
 
 impl Default for SubscriptionTableHandle {

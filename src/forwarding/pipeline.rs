@@ -28,8 +28,9 @@
 //! See `docs/data-plane/forwarding.md § Packet Ingress Pipeline`.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::forwarding::router::{RtpPacket, RtpRouter, UdpSender, NoopUdpSender, ForwardingMetrics};
 use crate::forwarding::srtp::SrtpSessionPool;
@@ -39,6 +40,7 @@ use crate::forwarding::nack_buffer::NackBufferMap;
 use crate::forwarding::rtcp::RtcpEngine;
 use crate::forwarding::jitter_buffer::JitterBuffer;
 use crate::forwarding::rtp_ext::{self, parse_extensions, rid_to_spatial_layer, parse_vp9_layers};
+use crate::transport::{PeerTransportManager, TransportEvent};
 use crate::types::TransportKey;
 
 // ---------------------------------------------------------------------------
@@ -266,6 +268,8 @@ pub struct ForwardingPipeline {
     pub rtcp_engine:   Arc<RtcpEngine>,
     pub udp_sender:    Arc<dyn UdpSender>,
     pub extmap:        ExtmapConfig,
+    /// Optional ICE/DTLS transport manager. Set via `set_transport_manager()`.
+    transport_mgr:     Option<Arc<Mutex<PeerTransportManager>>>,
 }
 
 impl ForwardingPipeline {
@@ -305,7 +309,53 @@ impl ForwardingPipeline {
             metrics,
         );
 
-        Self { router, srtp_pool, table, jitter_buffer, rtcp_engine, udp_sender, extmap }
+        Self { router, srtp_pool, table, jitter_buffer, rtcp_engine, udp_sender, extmap, transport_mgr: None }
+    }
+
+    // -----------------------------------------------------------------------
+    // Transport (ICE/DTLS)
+    // -----------------------------------------------------------------------
+
+    /// Attach a `PeerTransportManager` to this pipeline.
+    ///
+    /// After attaching, inbound STUN/DTLS packets are forwarded to it.
+    /// Call `spawn_transport_event_handler()` to wire events back.
+    pub fn set_transport_manager(&mut self, mgr: PeerTransportManager) {
+        self.transport_mgr = Some(Arc::new(Mutex::new(mgr)));
+    }
+
+    /// Spawn a task that consumes `TransportEvent`s emitted by the transport
+    /// manager and wires them into the forwarding engine:
+    ///
+    /// * `PeerAddrResolved`  → `table.update_peer_addr()` (enables UDP egress)
+    /// * `DtlsEstablished`   → `srtp_pool.register_session()` (enables SRTP)
+    /// * `TransportFailed`   → logged; session cleanup is caller's responsibility
+    pub fn spawn_transport_event_handler(
+        &self,
+        mut event_rx: mpsc::Receiver<TransportEvent>,
+    ) {
+        let table     = self.table.clone();
+        let srtp_pool = self.srtp_pool.clone();
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    TransportEvent::PeerAddrResolved { transport_key, peer_addr } => {
+                        table.update_peer_addr(transport_key, peer_addr);
+                        tracing::info!(transport_key = transport_key.0, %peer_addr,
+                            "pipeline: peer_addr resolved");
+                    }
+                    TransportEvent::DtlsEstablished { transport_key, key_material } => {
+                        srtp_pool.register_session(transport_key, &key_material);
+                        tracing::info!(transport_key = transport_key.0,
+                            "pipeline: SRTP session registered");
+                    }
+                    TransportEvent::TransportFailed { transport_key, reason } => {
+                        tracing::warn!(transport_key = transport_key.0, %reason,
+                            "pipeline: transport failed");
+                    }
+                }
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -325,9 +375,9 @@ impl ForwardingPipeline {
     pub async fn run_ingress(
         &self,
         transport_key: TransportKey,
-        mut rx: mpsc::Receiver<Bytes>,
+        mut rx: mpsc::Receiver<(Bytes, SocketAddr)>,
     ) {
-        while let Some(datagram) = rx.recv().await {
+        while let Some((datagram, src_addr)) = rx.recv().await {
             match classify_packet(&datagram) {
                 // ── RTP ───────────────────────────────────────────────────
                 PacketKind::Rtp => {
@@ -341,14 +391,25 @@ impl ForwardingPipeline {
 
                 // ── STUN (ICE connectivity check) ─────────────────────────
                 PacketKind::Stun => {
-                    // TODO(dtls): forward to the ICE agent for connectivity checks.
-                    tracing::trace!(transport_key = transport_key.0, "STUN packet received");
+                    if let Some(ref mgr) = self.transport_mgr {
+                        mgr.lock().await.handle_stun(
+                            transport_key, &datagram, src_addr,
+                            self.udp_sender.as_ref(),
+                        );
+                    } else {
+                        tracing::trace!(transport_key = transport_key.0,
+                            "STUN — no transport manager");
+                    }
                 }
 
                 // ── DTLS (handshake / record) ──────────────────────────────
                 PacketKind::Dtls => {
-                    // TODO(dtls): forward to the DTLS state machine.
-                    tracing::trace!(transport_key = transport_key.0, "DTLS packet received");
+                    if let Some(ref mgr) = self.transport_mgr {
+                        mgr.lock().await.handle_dtls(transport_key, &datagram);
+                    } else {
+                        tracing::trace!(transport_key = transport_key.0,
+                            "DTLS — no transport manager");
+                    }
                 }
 
                 PacketKind::Unknown => {
@@ -685,7 +746,8 @@ mod tests {
         handle.swap(SubscriptionTable { version: 1, entries });
 
         let (tx, rx) = mpsc::channel(16);
-        tx.send(raw_rtp(42, 100, 9000)).await.unwrap();
+        let dummy: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        tx.send((raw_rtp(42, 100, 9000), dummy)).await.unwrap();
         drop(tx);
 
         pipeline.run_ingress(TransportKey(0), rx).await;
@@ -696,7 +758,8 @@ mod tests {
     async fn malformed_rtp_is_dropped_gracefully() {
         let (pipeline, _) = make_pipeline();
         let (tx, rx) = mpsc::channel(4);
-        tx.send(Bytes::from_static(b"bad")).await.unwrap();
+        let dummy: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        tx.send((Bytes::from_static(b"bad"), dummy)).await.unwrap();
         drop(tx);
         pipeline.run_ingress(TransportKey(0), rx).await;
     }
@@ -705,8 +768,9 @@ mod tests {
     async fn stun_and_dtls_packets_are_ignored_gracefully() {
         let (pipeline, _) = make_pipeline();
         let (tx, rx) = mpsc::channel(8);
-        tx.send(Bytes::from_static(&[0x00, 0x01, 0x00, 0x00])).await.unwrap(); // STUN
-        tx.send(Bytes::from_static(&[22, 0xFE, 0xFF, 0x00])).await.unwrap();   // DTLS
+        let dummy: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        tx.send((Bytes::from_static(&[0x00, 0x01, 0x00, 0x00]), dummy)).await.unwrap(); // STUN
+        tx.send((Bytes::from_static(&[22, 0xFE, 0xFF, 0x00]), dummy)).await.unwrap();   // DTLS
         drop(tx);
         pipeline.run_ingress(TransportKey(0), rx).await;
     }
@@ -727,7 +791,8 @@ mod tests {
         // Deliver as RTCP — first byte must be in [192,223].
         // Swap byte 0 to 0xC1 (192, V=3 not standard but passes demux for test).
         nack[0] = 0xC1_u8;
-        tx.send(Bytes::from(nack)).await.unwrap();
+        let dummy: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        tx.send((Bytes::from(nack), dummy)).await.unwrap();
         drop(tx);
 
         pipeline.run_ingress(TransportKey(0), rx).await;
