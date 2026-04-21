@@ -24,6 +24,7 @@ pub mod topology;
 
 use crate::control::subscription_engine::{SubscriptionEngineApi, SubscriptionTrigger};
 use crate::policy::client::PolicyClient;
+use crate::rpc::sfu_node_pool::SfuNodeClientPool;
 use crate::state::raft::commands::{RaftCommand, RaftOutcome};
 use crate::state::ClusterStateStore;
 use crate::types::*;
@@ -76,6 +77,9 @@ pub struct RoomManager {
     policy_client:       Arc<PolicyClient>,
     subscription_engine: Arc<dyn SubscriptionEngineApi>,
 
+    /// gRPC client pool — drives ICE init and peer teardown on SFU nodes.
+    sfu_pool: Arc<SfuNodeClientPool>,
+
     /// In-memory topology tracker — updated on every Raft commit event.
     topology_tracker: Arc<TopologyTracker>,
 
@@ -91,15 +95,16 @@ impl RoomManager {
         state_store:         Arc<dyn ClusterStateStore>,
         policy_client:       Arc<PolicyClient>,
         subscription_engine: Arc<dyn SubscriptionEngineApi>,
+        sfu_pool:            Arc<SfuNodeClientPool>,
     ) -> Self {
         let cascade_builder = Arc::new(CascadeGraphBuilder::new(Arc::clone(&policy_client)));
-        // Default: allow up to 10 concurrent migrations.
         let migration_coord = Arc::new(MigrationCoordinator::new(10));
 
         Self {
             state_store,
             policy_client,
             subscription_engine,
+            sfu_pool,
             topology_tracker: Arc::new(TopologyTracker::new()),
             cascade_builder,
             migration_coord,
@@ -327,15 +332,40 @@ impl RoomManagerApi for RoomManager {
 
         tracing::debug!(%room_id, version, "RM: placement committed to Raft");
 
-        // ── 3. Init ICE on target SFU node (stub) ────────────────────────
-        // TODO: sfu_node_client.init_ice(&peer, &offer_sdp).await?
-        let answer_sdp = format!(
-            "v=0\r\no=- {} 0 IN IP4 127.0.0.1\r\n",
-            version
-        );
-        let ice_candidates = vec![
-            format!("candidate:1 1 UDP 2130706431 {} 10000 typ host", decision.node_id),
-        ];
+        // ── 3. Init ICE on target SFU node ───────────────────────────────────
+        let (answer_sdp, ice_candidates) = match self.sfu_pool
+            .get_or_connect(&decision.node_id)
+            .await
+        {
+            Ok(client) => {
+                match client.init_ice(&peer.peer_id, room_id, &_offer_sdp).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(
+                            %room_id,
+                            peer_id = %peer.peer_id,
+                            error = %e,
+                            "RM: InitIce RPC failed — returning stub SDP"
+                        );
+                        // Fallback stub so join does not hard-fail during development.
+                        (
+                            format!("v=0\r\no=- {} 0 IN IP4 0.0.0.0\r\n", version),
+                            vec![format!("candidate:1 1 UDP 2130706431 {} 10000 typ host",
+                                decision.node_id)],
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%room_id, peer_id = %peer.peer_id, error = %e,
+                    "RM: no gRPC client for node — returning stub SDP");
+                (
+                    format!("v=0\r\no=- {} 0 IN IP4 0.0.0.0\r\n", version),
+                    vec![format!("candidate:1 1 UDP 2130706431 {} 10000 typ host",
+                        decision.node_id)],
+                )
+            }
+        };
 
         // ── 4. Trigger SE recompute ───────────────────────────────────────
         // The Subscription Engine normally picks this up from the Raft commit
@@ -381,6 +411,12 @@ impl RoomManagerApi for RoomManager {
 
         // Trigger SE recompute so orphaned subscriptions are removed.
         if let Some(topology) = self.topology_tracker.get(room_id) {
+            // Find which node this peer was on so we can teardown.
+            let peer_node = topology
+                .participants
+                .get(peer_id)
+                .map(|ps| ps.node.clone());
+
             if let Err(e) = self
                 .subscription_engine
                 .recompute_subscriptions(
@@ -391,6 +427,22 @@ impl RoomManagerApi for RoomManager {
                 .await
             {
                 tracing::warn!(%room_id, %peer_id, error = %e, "RM: SE recompute after leave failed");
+            }
+
+            // Teardown the ICE/DTLS session on the SFU node.
+            if let Some(node_id) = peer_node {
+                match self.sfu_pool.get_or_connect(&node_id).await {
+                    Ok(client) => {
+                        if let Err(e) = client.teardown_peer(peer_id).await {
+                            tracing::warn!(%room_id, %peer_id, error = %e,
+                                "RM: TeardownPeer RPC failed");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(%room_id, %peer_id, error = %e,
+                            "RM: no gRPC client for node during leave");
+                    }
+                }
             }
         }
 
@@ -593,7 +645,21 @@ impl RoomManager {
                         version,
                         "RM: peer re-placed after node failure"
                     );
+                    // Signal the new node to prepare ICE for this peer.
+                    match self.sfu_pool.get_or_connect(&decision.node_id).await {
+                        Ok(client) => {
+                            if let Err(e) = client.init_ice(peer_id, room_id, "").await {
+                                tracing::warn!(%room_id, %peer_id, error = %e,
+                                    "RM: InitIce on new node after failure failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(%room_id, %peer_id, error = %e,
+                                "RM: no gRPC client for new node after failure");
+                        }
+                    }
                     // TODO: signal_gateway.signal_ice_restart(peer_id, target_candidates)
+                    //       Blocked on Signal Gateway implementation.
                 }
                 Err(e) => {
                     tracing::error!(%room_id, %peer_id, error = %e, "RM: failed to write new placement");

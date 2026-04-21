@@ -145,6 +145,11 @@ pub struct StateStoreConfig {
     ///
     /// Seeds the SWIM member list at startup.  Empty in single-node mode.
     pub swim_peers:    HashMap<NodeId, SocketAddr>,
+    /// Bind address for the inter-node Raft RPC gRPC server.
+    ///
+    /// **Required** when `raft_peers.len() > 1` (multi-node mode).
+    /// Leave `None` for single-node / test deployments.
+    pub rpc_bind_addr: Option<SocketAddr>,
 }
 
 impl Default for StateStoreConfig {
@@ -157,6 +162,7 @@ impl Default for StateStoreConfig {
             local_raft_id: 0,
             raft_peers:    BTreeMap::from([(0u64, local_addr)]),
             swim_peers:    HashMap::new(),
+            rpc_bind_addr: None,
         }
     }
 }
@@ -211,30 +217,40 @@ pub async fn init(cfg: &StateStoreConfig) -> SfuResult<Arc<dyn ClusterStateStore
     .await
     .map_err(|e| SfuError::Internal(format!("Raft::new failed: {}", e)))?;
 
-    // Issue #3 / #4 — Honest API contract: fail early for multi-node configs.
+    // ---- Multi-node Raft RPC server ----------------------------------------
     //
-    // init() can only guarantee a *working* Raft cluster if the Raft RPC
-    // server is also started. The RPC server is not implemented inside init()
-    // (it is a separate wiring step that requires a bound gRPC listener).
-    //
-    // Returning Ok() for a multi-node config would silently produce a cluster
-    // that connects to no peers and never makes progress — a harder-to-debug
-    // failure than an explicit error at startup.
-    //
-    // To lift this restriction:
-    //   1. Implement src/rpc/raft_server.rs (RaftRpcServer::bind).
-    //   2. Accept a `rpc_bind_addr: SocketAddr` in StateStoreConfig.
-    //   3. Pass the Raft handle to the RPC server here and start it.
+    // When raft_peers has more than one entry, spawn the Raft RPC tonic server
+    // so peers can reach this node for AppendEntries / Vote / Snapshot RPCs.
+    // `rpc_bind_addr` must be set in StateStoreConfig for this to work.
     if cfg.raft_peers.len() > 1 {
-        return Err(SfuError::Internal(
-            format!(
-                "Multi-node Raft cluster is not yet supported by state::init() \
-                 (got {} peers). \
-                 Wire src/rpc/raft_server.rs and extend StateStoreConfig with \
-                 rpc_bind_addr before using multi-node mode.",
-                cfg.raft_peers.len()
+        let bind_addr = cfg.rpc_bind_addr.ok_or_else(|| {
+            SfuError::Internal(
+                "Multi-node Raft requires `rpc_bind_addr` to be set in StateStoreConfig. \
+                 Set it to the local gRPC listen address (e.g. '0.0.0.0:5051')."
+                    .to_string(),
             )
-        ));
+        })?;
+
+        use crate::rpc::raft_server::RaftRpcServer;
+        use crate::rpc::raft_proto::raft_service_server::RaftServiceServer;
+
+        let raft_for_rpc = raft.clone();
+        tokio::spawn(async move {
+            let server = RaftRpcServer::new(raft_for_rpc);
+            if let Err(e) = tonic::transport::Server::builder()
+                .add_service(RaftServiceServer::new(server))
+                .serve(bind_addr)
+                .await
+            {
+                tracing::error!("Raft RPC server exited unexpectedly: {}", e);
+            }
+        });
+
+        tracing::info!(
+            %bind_addr,
+            peers = cfg.raft_peers.len(),
+            "Raft RPC server started"
+        );
     }
 
     // ---- 4. Cluster initialisation (idempotent) ---------------------------

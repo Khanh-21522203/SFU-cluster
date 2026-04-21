@@ -156,7 +156,47 @@ impl SubscriptionTableHandle {
             );
         }
     }
+
+    /// Patch the simulcast layer config for a single (subscriber, ssrc) pair.
+    ///
+    /// Called by the SfuNodeControl gRPC server when the control plane sends an
+    /// `UpdateLayerConfig` RPC for immediate effect without a full table swap.
+    /// Atomically installs a new snapshot with `version + 1`.
+    pub fn update_layer_config(
+        &self,
+        subscriber_id: &crate::types::PeerId,
+        ssrc:          u32,
+        new_layer:     crate::types::LayerConfig,
+    ) {
+        let current = self.inner.load();
+        let mut entries = current.entries.clone();
+        let mut updated = false;
+
+        if let Some(egress_list) = entries.get_mut(&ssrc) {
+            for e in egress_list.iter_mut() {
+                if &e.subscriber_id == subscriber_id {
+                    e.simulcast_config = new_layer;
+                    updated = true;
+                }
+            }
+        }
+
+        if updated {
+            self.inner.swap(Arc::new(SubscriptionTable {
+                version: current.version + 1,
+                entries,
+            }));
+            tracing::debug!(
+                %subscriber_id,
+                ssrc,
+                spatial  = new_layer.spatial,
+                temporal = new_layer.temporal,
+                "SubscriptionTable: layer config updated"
+            );
+        }
+    }
 }
+
 
 impl Default for SubscriptionTableHandle {
     fn default() -> Self {

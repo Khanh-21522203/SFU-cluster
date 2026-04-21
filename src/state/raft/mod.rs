@@ -46,6 +46,6 @@ openraft::declare_raft_types!(
 );
 
 /// Convenience type aliases for our Raft TypeConfig.
-pub type SfuRaft   = openraft::Raft<SfuTypeConfig>;
+pub type SfuRaft   = openraft::Raft<SfuTypeConfig, store::SfuStateMachineWrapper>;
 pub type LogEntry  = openraft::type_config::alias::EntryOf<SfuTypeConfig>;
 pub type RaftError = openraft::error::RaftError<SfuTypeConfig>;

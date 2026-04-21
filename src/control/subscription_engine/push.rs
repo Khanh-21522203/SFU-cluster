@@ -37,12 +37,14 @@ pub trait SfuNodeClient: Send + Sync {
         table:    &SubscriptionTable,
     ) -> SfuResult<PushResponse>;
 
-    /// Apply a single-entry layer config update.
+    /// Apply a single-entry layer config update by SSRC.
+    ///
+    /// The control plane resolves `track_id → ssrc` before calling this.
     async fn update_layer_config(
         &self,
         node_id:       &NodeId,
         subscriber_id: &PeerId,
-        track_id:      &TrackId,
+        ssrc:          u32,
         new_layer:     LayerConfig,
     ) -> SfuResult<()>;
 }
@@ -109,25 +111,30 @@ pub async fn push_tables<C>(
 {
     let retry = RetryConfig::default();
 
-    // Push to each node concurrently.
-    let _ = &retry; // will be used once gRPC client pool is wired
-
     for (node_id, table) in tables {
-        if let Some(_client) = clients.get(&node_id) {
-            // TODO: Once the gRPC client pool is wired, call push_with_retry.
-            // For now emit a log and skip (skeleton placeholder).
-            tracing::debug!(
-                %node_id,
-                version = table.version,
-                entries = table.entries.len(),
-                "push_tables: would push SubscriptionTable (gRPC client not yet wired)"
-            );
-        } else {
-            tracing::warn!(
-                %node_id,
-                "push_tables: no client for node — skipping push"
-            );
+        match clients.get(&node_id) {
+            Some(client) => {
+                match push_with_retry(client, &node_id, &table).await {
+                    Ok(resp) if resp.was_stale => {
+                        tracing::debug!(
+                            %node_id,
+                            version = table.version,
+                            "push_tables: node already at newer version (stale push)"
+                        );
+                    }
+                    Ok(_) => {
+                        tracing::debug!(%node_id, version = table.version, "push_tables: ok");
+                    }
+                    Err(e) => {
+                        tracing::warn!(%node_id, error = %e, "push_tables: all retries failed");
+                    }
+                }
+            }
+            None => {
+                tracing::warn!(%node_id, "push_tables: no client for node — skipping push");
+            }
         }
+        let _ = &retry;
     }
 }
 

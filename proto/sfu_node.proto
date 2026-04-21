@@ -1,0 +1,111 @@
+syntax = "proto3";
+package sfu.node;
+
+// ── SfuNodeControl — control-plane → SFU data-plane gRPC service ─────────────
+//
+// The control plane (Subscription Engine, Room Manager) calls these RPCs
+// on the SFU node that owns a set of peers.
+//
+// Concurrency contract:
+//   - SetSubscriptionTable is idempotent and version-guarded (stale writes ignored).
+//   - TeardownPeer and InitIce are at-most-once operations per peer session.
+
+service SfuNodeControl {
+    // Push a full subscription table snapshot to the SFU node.
+    // Replaces the current table atomically if version is newer.
+    rpc SetSubscriptionTable(SetSubscriptionTableRequest)
+        returns (SetSubscriptionTableResponse);
+
+    // Apply a single simulcast layer-config update for a subscriber.
+    // Faster than a full SetSubscriptionTable when only the layer changes.
+    rpc UpdateLayerConfig(UpdateLayerConfigRequest)
+        returns (AckResponse);
+
+    // Signal the SFU node to initialise ICE/DTLS for a newly placed peer.
+    // Returns the answer SDP and ICE candidates the gateway should relay.
+    rpc InitIce(InitIceRequest)
+        returns (InitIceResponse);
+
+    // Tear down an existing peer session (ICE/DTLS/SRTP contexts freed).
+    rpc TeardownPeer(TeardownPeerRequest)
+        returns (AckResponse);
+}
+
+// ── Shared types ─────────────────────────────────────────────────────────────
+
+message LayerConfigPb {
+    uint32 spatial  = 1;
+    uint32 temporal = 2;
+}
+
+// Wire representation of forwarding::subscription_table::EgressEntry.
+message EgressEntryPb {
+    string        subscriber_id    = 1;
+    uint32        transport_key    = 2;
+    LayerConfigPb simulcast_config = 3;
+    uint32        max_bitrate_kbps = 4;
+    bool          active           = 5;
+    uint32        ssrc_remap       = 6;
+    // Empty string means "not yet resolved" (peer_addr is Option<SocketAddr>).
+    string        peer_addr        = 7;
+    // Empty string means "local subscriber, no relay" (relay_node is Option<NodeId>).
+    string        relay_node       = 8;
+}
+
+// All egress entries for a single publisher SSRC.
+message SsrcEgressList {
+    uint32                 ssrc    = 1;
+    repeated EgressEntryPb entries = 2;
+}
+
+// Generic ACK response for RPCs with no meaningful return value.
+message AckResponse {
+    bool   ok           = 1;
+    string error_detail = 2;  // empty if ok = true
+}
+
+// ── SetSubscriptionTable ──────────────────────────────────────────────────────
+
+message SetSubscriptionTableRequest {
+    string                node_id      = 1;
+    uint64                version      = 2;
+    repeated SsrcEgressList ssrc_entries = 3;
+}
+
+message SetSubscriptionTableResponse {
+    // The version now active on the SFU node after this call.
+    uint64 applied_version = 1;
+    // True if the node already had a version >= the requested version.
+    // The table was NOT swapped in this case.
+    bool   was_stale       = 2;
+}
+
+// ── UpdateLayerConfig ─────────────────────────────────────────────────────────
+
+message UpdateLayerConfigRequest {
+    string        subscriber_id = 1;
+    uint32        ssrc          = 2;
+    LayerConfigPb new_layer     = 3;
+}
+
+// ── InitIce ───────────────────────────────────────────────────────────────────
+
+message InitIceRequest {
+    string peer_id   = 1;
+    string room_id   = 2;
+    // SDP offer from the client (forwarded by the Signal Gateway).
+    string offer_sdp = 3;
+}
+
+message InitIceResponse {
+    // SDP answer to relay back to the client.
+    string          answer_sdp     = 1;
+    // ICE candidates to relay to the client.
+    repeated string ice_candidates = 2;
+}
+
+// ── TeardownPeer ──────────────────────────────────────────────────────────────
+
+message TeardownPeerRequest {
+    string peer_id = 1;
+}

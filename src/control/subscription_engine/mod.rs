@@ -29,6 +29,7 @@ pub mod versioning;
 
 use crate::policy::client::PolicyClient;
 use crate::relay::RelayManagerApi;
+use crate::rpc::sfu_node_pool::SfuNodeClientPool;
 use crate::state::raft::commands::RaftCommand;
 use crate::state::raft::store::RaftCommitEvent;
 use crate::state::ClusterStateStore;
@@ -89,6 +90,9 @@ pub struct SubscriptionEngine {
     policy_client:  Arc<PolicyClient>,
     relay_manager:  Arc<dyn RelayManagerApi>,
 
+    /// gRPC client pool — one connection per SFU node.
+    sfu_pool: Arc<SfuNodeClientPool>,
+
     /// Per-subscriber current plan cache: `(room_id, peer_id) → plan`.
     plan_cache: Arc<Mutex<HashMap<(RoomId, PeerId), SubscriptionPlan>>>,
 
@@ -104,11 +108,13 @@ impl SubscriptionEngine {
         state_store:   Arc<dyn ClusterStateStore>,
         policy_client: Arc<PolicyClient>,
         relay_manager: Arc<dyn RelayManagerApi>,
+        sfu_pool:      Arc<SfuNodeClientPool>,
     ) -> Self {
         Self {
             state_store,
             policy_client,
             relay_manager,
+            sfu_pool,
             plan_cache:      Arc::new(Mutex::new(HashMap::new())),
             relay_demand:    Arc::new(Mutex::new(HashMap::new())),
             version_tracker: Arc::new(VersionTracker::new()),
@@ -445,14 +451,32 @@ impl SubscriptionEngineApi for SubscriptionEngine {
 
         // ── Step 5: Push to SFU nodes ────────────────────────────────────────
         for (node_id, table) in &tables {
-            tracing::debug!(
-                %room_id,
-                %node_id,
-                version = table.version,
-                ssrc_entries = table.entries.len(),
-                "SE: SubscriptionTable ready (gRPC push not yet wired)"
-            );
-            // TODO: push_with_retry(&sfu_client_pool[node_id], node_id, table).await?;
+            match self.sfu_pool.get_or_connect(node_id).await {
+                Ok(client) => {
+                    use crate::control::subscription_engine::push::push_with_retry;
+                    match push_with_retry(&client, node_id, table).await {
+                        Ok(resp) if resp.was_stale => {
+                            tracing::debug!(
+                                %room_id, %node_id,
+                                version = table.version,
+                                "SE: push stale (node already newer)"
+                            );
+                        }
+                        Ok(_) => {
+                            tracing::debug!(%room_id, %node_id, version = table.version,
+                                "SE: SubscriptionTable pushed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(%room_id, %node_id, error = %e,
+                                "SE: push_with_retry failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%room_id, %node_id, error = %e,
+                        "SE: no gRPC client for node — skipping push");
+                }
+            }
         }
 
         // ── Step 6: Relay demand reconciliation ──────────────────────────────
