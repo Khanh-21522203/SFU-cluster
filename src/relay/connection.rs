@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
 use crate::forwarding::pipeline::ExtmapConfig;
-use crate::forwarding::router::RtpRouter;
+use crate::forwarding::router::{RelayEgressSender, RtpRouter};
 use crate::relay::stream::{
     spawn_egress_stream, spawn_ingress_stream, EgressStreamHandle, RelayWirePacket,
 };
@@ -339,8 +339,52 @@ impl RelayManagerApi for RelayConnectionManager {
 }
 
 // ---------------------------------------------------------------------------
-// Accept loop (incoming connections from peer nodes)
+// RelayEgressSender impl (hot-path: sync, non-blocking)
 // ---------------------------------------------------------------------------
+
+/// Implements the forwarding engine's `RelayEgressSender` trait.
+///
+/// Called synchronously from `RtpRouter::route_packet()` for each RTP packet
+/// destined for a remote subscriber.  Uses `try_read()` + `try_send()` to
+/// remain non-blocking on the hot path.
+///
+/// Packet is silently dropped if:
+/// * No QUIC connection exists to the target node yet.
+/// * The egress stream's MPSC buffer is full (backpressure → drop).
+impl RelayEgressSender for RelayConnectionManager {
+    fn try_relay(
+        &self,
+        target_node: &NodeId,
+        ssrc:        u32,
+        peer_id:     u16,
+        payload:     bytes::Bytes,
+        is_keyframe: bool,
+    ) {
+        // Non-blocking read of the connection pool.
+        let Ok(conns) = self.connections.try_read() else {
+            // Lock is briefly held by a writer (reconnect path) — drop this packet.
+            return;
+        };
+
+        let Some(conn) = conns.get(target_node) else {
+            tracing::trace!(target_node = %target_node, ssrc, "relay: no connection — dropping packet");
+            return;
+        };
+
+        let Some(stream) = conn.streams.get(&ssrc) else {
+            tracing::trace!(target_node = %target_node, ssrc, "relay: no stream — dropping packet");
+            return;
+        };
+
+        let pkt = RelayWirePacket { srtp_payload: payload, is_keyframe, ssrc, peer_id };
+
+        // try_send is non-blocking: drops if channel is full (backpressure handling
+        // is the egress task's responsibility via BackpressureTracker).
+        let _ = stream.handle.packet_tx.try_send(pkt);
+    }
+}
+
+
 
 /// Accept incoming QUIC connections from peer nodes.
 ///

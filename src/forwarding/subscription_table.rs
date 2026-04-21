@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use crate::types::{PeerId, TransportKey, LayerConfig};
+use crate::types::{NodeId, PeerId, TransportKey, LayerConfig};
 
 /// Entry describing how to forward a packet to one subscriber.
 #[derive(Debug, Clone)]
@@ -31,15 +31,21 @@ pub struct EgressEntry {
     pub active:           bool,
     /// Outgoing SSRC (rewritten from publisher's SSRC).
     pub ssrc_remap:       u32,
-    /// ICE-negotiated UDP address for this subscriber.
+    /// ICE-negotiated UDP address for local subscribers.
     ///
-    /// `None` during testing or before ICE completes.  Populated by the
-    /// Subscription Engine from the peer's ICE candidate address.
+    /// `None` for remote subscribers (use `relay_node` instead) or before ICE
+    /// completes.
     ///
     /// # TODO(dtls)
     /// Set by the ICE/DTLS task once the transport is established.
     pub peer_addr:        Option<SocketAddr>,
+    /// Node ID of the remote SFU if this subscriber is on a different node.
+    ///
+    /// When `Some(node)`, the forwarding engine routes via the relay egress
+    /// sender instead of direct UDP.  `None` means the subscriber is local.
+    pub relay_node:       Option<NodeId>,
 }
+
 
 /// Immutable snapshot of the subscription routing table.
 ///

@@ -678,6 +678,7 @@ mod tests {
             active:           true,
             ssrc_remap:       7001,
             peer_addr:        None,
+            relay_node:       None,
         };
         let mut entries: HashMap<u32, Vec<EgressEntry>> = HashMap::new();
         entries.insert(42, vec![entry]);

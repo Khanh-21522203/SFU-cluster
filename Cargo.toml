@@ -68,3 +68,6 @@ rcgen = { version = "0.13", features = ["ring"] }
 
 [build-dependencies]
 tonic-build = "0.12"
+
+[dev-dependencies]
+tempfile = "3.27.0"

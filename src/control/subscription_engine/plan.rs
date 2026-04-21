@@ -108,6 +108,8 @@ pub fn aggregate_to_tables(
                 ssrc_remap:       ssrc,             // SSRC rewriting handled by SFU node
                 // TODO(dtls): populated by the ICE/DTLS task once transport is established.
                 peer_addr:        None,
+                // TODO(relay): set to Some(target_node) when subscriber is on a remote node.
+                relay_node:       None,
             };
 
             ssrc_map.entry(ssrc).or_default().push(egress);
