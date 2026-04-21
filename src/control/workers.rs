@@ -130,11 +130,10 @@ fn spawn_heartbeat_sender(
 
 /// Collect the current node's capacity snapshot from system counters.
 ///
-/// In production this reads `/proc/stat` (CPU), active stream counters from
-/// the RTP router, and network interface egress stats. For now returns a
-/// zero-filled placeholder that compiles without external system dependencies.
+/// Reads CPU load from `/proc/loadavg` (1-min average / logical CPU count).
+/// Active stream / bandwidth counters are wired once the RTP router exposes
+/// `Arc<AtomicU64>` metrics handles. Until then they default to 0.
 fn collect_local_capacity(node_id: &NodeId) -> NodeCapacity {
-    // TODO: replace with real sysinfo / procfs reads.
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -142,16 +141,40 @@ fn collect_local_capacity(node_id: &NodeId) -> NodeCapacity {
 
     NodeCapacity {
         node_id:               node_id.clone(),
-        region:                String::new(),      // TODO: read from NodeRegistration
-        data_center:           String::new(),      // TODO: read from NodeRegistration
-        cpu_load_pct:          0.0,                // TODO: read from /proc/stat
-        active_streams:        0,                  // TODO: read from RtpRouter metrics
-        egress_bandwidth_gbps: 0.0,                // TODO: read from network interface
-        active_rooms:          0,                  // TODO: read from topology tracker
-        active_peers:          0,                  // TODO: read from topology tracker
+        region:                String::new(),  // TODO: read from NodeRegistration
+        data_center:           String::new(),  // TODO: read from NodeRegistration
+        cpu_load_pct:          read_cpu_load_pct(),
+        active_streams:        0,              // TODO: wire RtpRouter metric counter
+        egress_bandwidth_gbps: 0.0,            // TODO: wire network interface stats
+        active_rooms:          0,              // TODO: wire topology tracker counter
+        active_peers:          0,              // TODO: wire topology tracker counter
         health:                NodeHealth::Alive,
         reported_at_unix_ms:   now_ms,
     }
+}
+
+/// Estimate CPU utilisation from `/proc/loadavg`.
+///
+/// Uses the 1-minute load average divided by the number of logical CPUs.
+/// The result is clamped to [0.0, 100.0]. Returns 0.0 if the file cannot
+/// be read (non-Linux or permission error — treated as "unknown load").
+///
+/// Note: load average is not the same as CPU utilisation, but it is a
+/// reasonable proxy and requires no external crates.
+fn read_cpu_load_pct() -> f32 {
+    let content = match std::fs::read_to_string("/proc/loadavg") {
+        Ok(c)  => c,
+        Err(_) => return 0.0,
+    };
+    // Format: "0.52 0.58 0.59 1/512 12345"
+    let load1: f32 = match content.split_whitespace().next().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None    => return 0.0,
+    };
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as f32)
+        .unwrap_or(1.0);
+    (load1 / cpus * 100.0).clamp(0.0, 100.0)
 }
 
 // ---------------------------------------------------------------------------

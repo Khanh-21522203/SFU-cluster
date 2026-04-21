@@ -109,11 +109,20 @@ pub enum PacketKind {
 /// and extended for TURN (bytes 64–79 → ignored as Unknown here).
 pub fn classify_packet(data: &[u8]) -> PacketKind {
     match data.first() {
-        None          => PacketKind::Unknown,
+        None      => PacketKind::Unknown,
         Some(&b) => match b {
-            0..=3     => PacketKind::Stun,
-            20..=63   => PacketKind::Dtls,
-            128..=191 => PacketKind::Rtp,
+            0..=3   => PacketKind::Stun,
+            20..=63 => PacketKind::Dtls,
+            // RFC 5764 §5.1.2 + RFC 3551:
+            // Both RTP and RTCP have byte-0 = 0x80 (V=2 P=0 …).
+            // Distinguish them by the payload type in byte 1:
+            //   RTCP PT 200..=210 (SR, RR, SDES, BYE, APP, RTPFB, PSFB, XR, …)
+            //   RTP  PT 96..=127  (dynamic, per SDP a=rtpmap)
+            // Byte-0 range 192..=223 (legacy V-bit variants) stays as RTCP.
+            128..=191 => match data.get(1).map(|b| b & 0x7F) {
+                Some(200..=210) => PacketKind::Rtcp,
+                _               => PacketKind::Rtp,
+            },
             192..=223 => PacketKind::Rtcp,
             _         => PacketKind::Unknown,
         },
@@ -394,7 +403,7 @@ impl ForwardingPipeline {
                     if let Some(ref mgr) = self.transport_mgr {
                         mgr.lock().await.handle_stun(
                             transport_key, &datagram, src_addr,
-                            self.udp_sender.as_ref(),
+                            self.udp_sender.clone(),
                         );
                     } else {
                         tracing::trace!(transport_key = transport_key.0,

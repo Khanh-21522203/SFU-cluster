@@ -156,7 +156,7 @@ impl PeerTransport {
         &mut self,
         data:       &[u8],
         src_addr:   SocketAddr,
-        udp_sender: &dyn UdpSender,
+        udp_sender: Arc<dyn UdpSender>,
         local_addr: SocketAddr,
     ) {
         if self.state == TransportState::Established
@@ -189,7 +189,7 @@ impl PeerTransport {
                 %src_addr,
                 "ICE resolved — starting DTLS"
             );
-            self.spawn_dtls_task(src_addr, local_addr);
+            self.spawn_dtls_task(src_addr, local_addr, udp_sender);
         }
     }
 
@@ -207,9 +207,27 @@ impl PeerTransport {
     // DTLS handshake task
     // -----------------------------------------------------------------------
 
-    fn spawn_dtls_task(&mut self, peer_addr: SocketAddr, local_addr: SocketAddr) {
-        let (conn, _egress_rx) = UdpChannelConn::new(local_addr, peer_addr, 64);
+    fn spawn_dtls_task(
+        &mut self,
+        peer_addr:  SocketAddr,
+        local_addr: SocketAddr,
+        udp_sender: Arc<dyn UdpSender>,
+    ) {
+        let (conn, egress_rx) = UdpChannelConn::new(local_addr, peer_addr, 64);
         self.dtls_feed = Some(conn.ingress_tx.clone());
+
+        // Spawn the DTLS egress forwarder FIRST so that the DTLS engine's
+        // initial ClientHello records are consumed immediately when the
+        // handshake task starts. Without this, DTLSConn::new() blocks
+        // forever because its send() call on UdpChannelConn fills the
+        // bounded channel with no reader on the other end.
+        let udp_fwd = udp_sender.clone();
+        tokio::spawn(async move {
+            let mut rx = egress_rx;
+            while let Some(buf) = rx.recv().await {
+                udp_fwd.send(peer_addr, &buf);
+            }
+        });
 
         let cert      = self.config.certificate.clone();
         let is_client = self.config.is_dtls_client;
@@ -379,6 +397,11 @@ impl PeerTransportManager {
         tracing::debug!(transport_key = transport_key.0, "transport: unregistered");
     }
 
+    /// Returns true if a transport session for `transport_key` already exists.
+    pub fn contains(&self, transport_key: TransportKey) -> bool {
+        self.transports.contains_key(&transport_key)
+    }
+
     /// Handle an inbound STUN Binding Request.
     ///
     /// Called by `pipeline.rs` when `classify_packet()` returns `PacketKind::Stun`.
@@ -387,7 +410,7 @@ impl PeerTransportManager {
         transport_key: TransportKey,
         data:          &[u8],
         src_addr:      SocketAddr,
-        udp_sender:    &dyn UdpSender,
+        udp_sender:    Arc<dyn UdpSender>,
     ) {
         if let Some(t) = self.transports.get_mut(&transport_key) {
             t.handle_stun(data, src_addr, udp_sender, self.local_addr);
@@ -444,9 +467,9 @@ mod tests {
     fn handle_stun_unknown_is_noop() {
         let local: SocketAddr = "127.0.0.1:9001".parse().unwrap();
         let (mut mgr, _rx) = PeerTransportManager::new(local, 16);
-        let noop = NoopUdpSender;
         mgr.handle_stun(
-            TransportKey(99), &[], "127.0.0.1:5000".parse().unwrap(), &noop,
+            TransportKey(99), &[], "127.0.0.1:5000".parse().unwrap(),
+            Arc::new(NoopUdpSender),
         );
     }
 
@@ -468,7 +491,7 @@ mod tests {
             m
         };
 
-        mgr.handle_stun(tk, &req, peer, &NoopUdpSender);
+        mgr.handle_stun(tk, &req, peer, Arc::new(NoopUdpSender));
 
         let t = mgr.transports.get(&tk).unwrap();
         assert_eq!(t.state, TransportState::DtlsHandshaking);
