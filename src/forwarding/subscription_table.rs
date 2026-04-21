@@ -12,6 +12,7 @@
 
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use crate::types::{PeerId, TransportKey, LayerConfig};
 
@@ -30,6 +31,14 @@ pub struct EgressEntry {
     pub active:           bool,
     /// Outgoing SSRC (rewritten from publisher's SSRC).
     pub ssrc_remap:       u32,
+    /// ICE-negotiated UDP address for this subscriber.
+    ///
+    /// `None` during testing or before ICE completes.  Populated by the
+    /// Subscription Engine from the peer's ICE candidate address.
+    ///
+    /// # TODO(dtls)
+    /// Set by the ICE/DTLS task once the transport is established.
+    pub peer_addr:        Option<SocketAddr>,
 }
 
 /// Immutable snapshot of the subscription routing table.

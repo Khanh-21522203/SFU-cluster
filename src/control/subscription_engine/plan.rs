@@ -106,6 +106,8 @@ pub fn aggregate_to_tables(
                 max_bitrate_kbps: 0,               // TODO: derive from LayerConfig
                 active:           entry.active,
                 ssrc_remap:       ssrc,             // SSRC rewriting handled by SFU node
+                // TODO(dtls): populated by the ICE/DTLS task once transport is established.
+                peer_addr:        None,
             };
 
             ssrc_map.entry(ssrc).or_default().push(egress);
