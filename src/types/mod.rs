@@ -8,9 +8,11 @@ pub mod ids;
 pub mod enums;
 pub mod domain;
 pub mod error;
+pub mod events;
 
 // Re-export commonly used types for ergonomic imports.
 pub use ids::*;
 pub use enums::*;
 pub use domain::*;
 pub use error::*;
+pub use events::{RoomEvent, room_event_channel, ROOM_EVENT_CHANNEL_CAPACITY};

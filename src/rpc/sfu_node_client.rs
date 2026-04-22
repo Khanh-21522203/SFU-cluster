@@ -14,8 +14,9 @@ use crate::types::{LayerConfig, NodeId, PeerId, SfuError, SfuResult};
 
 use super::sfu_node_proto::{
     sfu_node_control_client::SfuNodeControlClient,
-    EgressEntryPb, InitIceRequest, LayerConfigPb, SetSubscriptionTableRequest,
-    SsrcEgressList, TeardownPeerRequest, UpdateLayerConfigRequest,
+    AddIceCandidateRequest, EgressEntryPb, InitIceRequest, LayerConfigPb,
+    SetSubscriptionTableRequest, SsrcEgressList, TeardownPeerRequest,
+    UpdateLayerConfigRequest,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,20 @@ impl SfuNodeGrpcClient {
         let req = TeardownPeerRequest { peer_id: peer_id.0.clone() };
         self.inner.clone().teardown_peer(req).await
             .map_err(|e| SfuError::Internal(format!("TeardownPeer RPC failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Forward a trickle ICE candidate to the SFU node.
+    ///
+    /// Best-effort: errors are logged but not propagated (the ICE process
+    /// will time out and retry automatically if a candidate is missed).
+    pub async fn add_ice_candidate(&self, peer_id: &PeerId, candidate: &str) -> SfuResult<()> {
+        let req = AddIceCandidateRequest {
+            peer_id:   peer_id.0.clone(),
+            candidate: candidate.to_string(),
+        };
+        self.inner.clone().add_ice_candidate(req).await
+            .map_err(|e| SfuError::Internal(format!("AddIceCandidate RPC failed: {e}")))?;
         Ok(())
     }
 }

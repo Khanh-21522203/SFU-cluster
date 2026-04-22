@@ -279,6 +279,23 @@ impl SfuNodeControl for SfuNodeControlServer {
 
         Ok(Response::new(AckResponse { ok: true, error_detail: String::new() }))
     }
+
+    // ── AddIceCandidate ──────────────────────────────────────────────────────
+
+    async fn add_ice_candidate(
+        &self,
+        request: Request<AddIceCandidateRequest>,
+    ) -> Result<Response<AckResponse>, Status> {
+        let req = request.into_inner();
+        // TODO(gateway): feed candidate into the live ICE agent for peer_id.
+        // Full trickle-ICE accumulation into PeerTransportManager is P2.
+        tracing::debug!(
+            peer_id   = %req.peer_id,
+            candidate = %req.candidate,
+            "AddIceCandidate: received (no-op stub — P2)"
+        );
+        Ok(Response::new(AckResponse { ok: true, error_detail: String::new() }))
+    }
 }
 
 // ---------------------------------------------------------------------------

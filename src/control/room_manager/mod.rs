@@ -37,15 +37,19 @@ use topology::TopologyTracker;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 // ---------------------------------------------------------------------------
 // Public API traits / structs
 // ---------------------------------------------------------------------------
 
-/// SDP answer + ICE candidates returned to the joining peer.
+/// SDP answer, ICE candidates, and SFU node identity returned to the joining peer.
 pub struct JoinResponse {
     pub answer_sdp:     String,
     pub ice_candidates: Vec<String>,
+    /// The SFU node that will host this peer session.
+    /// Used by the session layer to forward trickle ICE candidates.
+    pub node_id:        NodeId,
 }
 
 /// Room Manager API — consumed by the Signal Gateway.
@@ -70,8 +74,8 @@ pub trait RoomManagerApi: Send + Sync {
 
 /// The Room Manager — the highest-stakes control plane service.
 ///
-/// Holds references to all collaborators. The `sfu_node_gateway` field is a
-/// placeholder until the gRPC pool is wired; ICE setup returns stub SDPs.
+/// Holds references to all collaborators. Emits `RoomEvent`s on `event_tx`
+/// so the Signal Gateway can push real-time notifications to connected clients.
 pub struct RoomManager {
     state_store:         Arc<dyn ClusterStateStore>,
     policy_client:       Arc<PolicyClient>,
@@ -88,6 +92,9 @@ pub struct RoomManager {
 
     /// Migration coordinator (4-phase protocol + rate limiting).
     migration_coord: Arc<MigrationCoordinator>,
+
+    /// Broadcast bus for room lifecycle events consumed by the Signal Gateway.
+    event_tx: broadcast::Sender<RoomEvent>,
 }
 
 impl RoomManager {
@@ -99,6 +106,7 @@ impl RoomManager {
     ) -> Self {
         let cascade_builder = Arc::new(CascadeGraphBuilder::new(Arc::clone(&policy_client)));
         let migration_coord = Arc::new(MigrationCoordinator::new(10));
+        let (event_tx, _) = crate::types::room_event_channel();
 
         Self {
             state_store,
@@ -108,7 +116,15 @@ impl RoomManager {
             topology_tracker: Arc::new(TopologyTracker::new()),
             cascade_builder,
             migration_coord,
+            event_tx,
         }
+    }
+
+    /// Subscribe to room lifecycle events (join / leave / ICE restart).
+    ///
+    /// Call this once at startup to wire the Signal Gateway's `NotifyDispatcher`.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RoomEvent> {
+        self.event_tx.subscribe()
     }
 
     // -------------------------------------------------------------------------
@@ -388,7 +404,14 @@ impl RoomManagerApi for RoomManager {
             "RM: participant join complete"
         );
 
-        Ok(JoinResponse { answer_sdp, ice_candidates })
+        // Notify the Signal Gateway so other room members receive PeerJoined.
+        let _ = self.event_tx.send(RoomEvent::ParticipantJoined {
+            room_id:   room_id.clone(),
+            peer_id:   peer.peer_id.clone(),
+            track_ids: vec![],
+        });
+
+        Ok(JoinResponse { answer_sdp, ice_candidates, node_id: decision.node_id })
     }
 
     // -------------------------------------------------------------------------
@@ -445,6 +468,12 @@ impl RoomManagerApi for RoomManager {
                 }
             }
         }
+
+        // Notify the Signal Gateway so other room members receive PeerLeft.
+        let _ = self.event_tx.send(RoomEvent::ParticipantLeft {
+            room_id: room_id.clone(),
+            peer_id: peer_id.clone(),
+        });
 
         tracing::info!(%room_id, %peer_id, "RM: participant left");
         Ok(())
@@ -648,9 +677,18 @@ impl RoomManager {
                     // Signal the new node to prepare ICE for this peer.
                     match self.sfu_pool.get_or_connect(&decision.node_id).await {
                         Ok(client) => {
-                            if let Err(e) = client.init_ice(peer_id, room_id, "").await {
-                                tracing::warn!(%room_id, %peer_id, error = %e,
-                                    "RM: InitIce on new node after failure failed");
+                            match client.init_ice(peer_id, room_id, "").await {
+                                Ok((_, ice_candidates)) => {
+                                    // Signal affected peer to restart ICE on the new node.
+                                    let _ = self.event_tx.send(RoomEvent::IceRestartRequired {
+                                        peer_id:        peer_id.clone(),
+                                        ice_candidates,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::warn!(%room_id, %peer_id, error = %e,
+                                        "RM: InitIce on new node after failure failed");
+                                }
                             }
                         }
                         Err(e) => {
@@ -658,8 +696,6 @@ impl RoomManager {
                                 "RM: no gRPC client for new node after failure");
                         }
                     }
-                    // TODO: signal_gateway.signal_ice_restart(peer_id, target_candidates)
-                    //       Blocked on Signal Gateway implementation.
                 }
                 Err(e) => {
                     tracing::error!(%room_id, %peer_id, error = %e, "RM: failed to write new placement");

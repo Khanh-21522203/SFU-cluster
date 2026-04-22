@@ -49,6 +49,9 @@ ring = "0.17"
 # Bytes
 bytes = "1"
 
+# WebSocket (Signal Gateway)
+tokio-tungstenite = "0.23"
+
 # Error handling
 anyhow = "1"
 thiserror = "2"

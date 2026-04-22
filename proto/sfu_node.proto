@@ -29,6 +29,11 @@ service SfuNodeControl {
     // Tear down an existing peer session (ICE/DTLS/SRTP contexts freed).
     rpc TeardownPeer(TeardownPeerRequest)
         returns (AckResponse);
+
+    // Forward a trickle ICE candidate from the client to the SFU node.
+    // The SFU node feeds it into the active ICE agent for the peer session.
+    rpc AddIceCandidate(AddIceCandidateRequest)
+        returns (AckResponse);
 }
 
 // ── Shared types ─────────────────────────────────────────────────────────────
@@ -108,4 +113,13 @@ message InitIceResponse {
 
 message TeardownPeerRequest {
     string peer_id = 1;
+}
+
+// ── AddIceCandidate ───────────────────────────────────────────────────────────
+
+message AddIceCandidateRequest {
+    // Peer whose ICE agent should receive this candidate.
+    string peer_id   = 1;
+    // RFC 8839 candidate-attribute string (without the "a=candidate:" prefix).
+    string candidate = 2;
 }

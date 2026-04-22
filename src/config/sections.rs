@@ -105,6 +105,10 @@ pub struct RebalancingConfig {
 pub struct GatewayConfig {
     pub websocket_port: u16,
     pub grpc_port:      u16,
+    /// HMAC-SHA256 secret for JWT validation, hex-encoded.
+    /// Set to an empty string in development to bypass auth (a WARN is logged).
+    #[serde(default)]
+    pub jwt_secret_hex: String,
     pub rate_limit:     RateLimitConfig,
 }
 
