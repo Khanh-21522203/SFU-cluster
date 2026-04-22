@@ -1,0 +1,98 @@
+syntax = "proto3";
+package sfu.signaling;
+
+// ── GatewayControl — internal gRPC service exposed by the Signal Gateway ──────
+//
+// The Room Manager (and Node Health Monitor) calls these RPCs to push events to
+// connected WebRTC clients. The Signal Gateway translates each call into a
+// WebSocket message on the appropriate long-lived client connection.
+//
+// Client-side WebRTC signaling (join / offer / candidate) travels over WebSocket
+// and is NOT modelled here — this file covers only the inbound control path
+// from the Control Plane to the Gateway.
+
+service GatewayControl {
+    // Signal a single peer to restart ICE onto a new SFU node.
+    // Used during planned migration (rebalancing).
+    rpc SignalIceRestart      (IceRestartRequest)      returns (GatewayAck);
+
+    // Signal multiple peers to restart ICE simultaneously.
+    // Used during unplanned node failure recovery.
+    rpc BulkSignalIceRestart  (BulkIceRestartRequest)  returns (GatewayAck);
+
+    // Push a PeerJoined notification to all existing participants in the room.
+    rpc NotifyPeerJoined      (PeerJoinedEvent)        returns (GatewayAck);
+
+    // Push a PeerLeft notification to all remaining participants in the room.
+    rpc NotifyPeerLeft        (PeerLeftEvent)          returns (GatewayAck);
+
+    // Deliver a trickle ICE candidate from the SFU node to a specific client.
+    // The SFU node emits candidates asynchronously after InitIce.
+    rpc DeliverIceCandidate   (IceCandidateDelivery)  returns (GatewayAck);
+}
+
+// ── Shared types ──────────────────────────────────────────────────────────────
+
+message GatewayAck {
+    bool   ok           = 1;
+    string error_detail = 2;  // empty if ok = true
+}
+
+// ── SignalIceRestart ───────────────────────────────────────────────────────────
+
+message IceRestartRequest {
+    string          peer_id        = 1;
+    // New ICE credentials the client should use to connect to the target SFU node.
+    string          ice_ufrag      = 2;
+    string          ice_pwd        = 3;
+    // RFC 8839 candidate-attribute strings (without "a=candidate:" prefix).
+    repeated string ice_candidates = 4;
+    // The SFU node the client will connect to after the ICE restart.
+    string          target_node_id = 5;
+}
+
+// ── BulkSignalIceRestart ──────────────────────────────────────────────────────
+
+message PeerIceRestartEntry {
+    string          peer_id        = 1;
+    string          ice_ufrag      = 2;
+    string          ice_pwd        = 3;
+    repeated string ice_candidates = 4;
+    string          target_node_id = 5;
+}
+
+message BulkIceRestartRequest {
+    // One entry per peer that must restart ICE.
+    // The gateway fans out the appropriate WebSocket message to each client.
+    repeated PeerIceRestartEntry peers = 1;
+}
+
+// ── NotifyPeerJoined ──────────────────────────────────────────────────────────
+
+message TrackDescriptor {
+    string track_id = 1;
+    string kind     = 2;  // "audio" | "video"
+    uint32 ssrc     = 3;
+}
+
+message PeerJoinedEvent {
+    string                   room_id  = 1;
+    string                   peer_id  = 2;
+    repeated TrackDescriptor tracks   = 3;
+}
+
+// ── NotifyPeerLeft ────────────────────────────────────────────────────────────
+
+message PeerLeftEvent {
+    string room_id = 1;
+    string peer_id = 2;
+}
+
+// ── DeliverIceCandidate ───────────────────────────────────────────────────────
+
+message IceCandidateDelivery {
+    // Peer whose WebSocket connection should receive this candidate.
+    string peer_id   = 1;
+    // RFC 8839 candidate-attribute string (without the "a=candidate:" prefix).
+    string candidate = 2;
+}

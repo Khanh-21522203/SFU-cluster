@@ -6,9 +6,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[
                 "proto/raft.proto",
                 "proto/sfu_node.proto",
-                // Uncomment as other .proto files are added:
-                // "proto/signaling.proto",
-                // "proto/admin.proto",
+                "proto/policy.proto",
+                "proto/signaling.proto",
+                "proto/admin.proto",
             ],
             &["proto/"],
         )?;

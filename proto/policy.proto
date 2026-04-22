@@ -1,0 +1,263 @@
+syntax = "proto3";
+package sfu.policy;
+
+// ── Shared enums ──────────────────────────────────────────────────────────────
+// Proto3 enum values are package-scoped (C++ rules), so all values must be
+// unique within the package. Each enum is prefixed with its own name.
+
+enum NodeHealth {
+    NODE_HEALTH_ALIVE   = 0;
+    NODE_HEALTH_SUSPECT = 1;
+    NODE_HEALTH_DEAD    = 2;
+}
+
+enum MediaKind {
+    MEDIA_KIND_AUDIO = 0;
+    MEDIA_KIND_VIDEO = 1;
+    MEDIA_KIND_NONE  = 2;  // subscribe-only peer
+}
+
+enum PeerState {
+    PEER_STATE_CONNECTING = 0;
+    PEER_STATE_ACTIVE     = 1;
+    PEER_STATE_MIGRATING  = 2;
+    PEER_STATE_LEAVING    = 3;
+}
+
+enum PlacementStrategy {
+    PLACEMENT_STRATEGY_CO_LOCATION = 0;
+    PLACEMENT_STRATEGY_GEO_AWARE   = 1;
+    PLACEMENT_STRATEGY_POLICY      = 2;
+}
+
+enum PlacementReason {
+    PLACEMENT_REASON_CO_LOCATION   = 0;
+    PLACEMENT_REASON_GEO_PROXIMITY = 1;
+    PLACEMENT_REASON_LOAD_BALANCE  = 2;
+    PLACEMENT_REASON_POLICY_CUSTOM = 3;
+}
+
+enum RebalancingTrigger {
+    REBALANCING_TRIGGER_CPU_THRESHOLD       = 0;
+    REBALANCING_TRIGGER_BANDWIDTH_SATURATED = 1;
+    REBALANCING_TRIGGER_PERIODIC_EVAL       = 2;
+    REBALANCING_TRIGGER_MANUAL              = 3;
+}
+
+// ── PolicyContext — shared input for every policy call ────────────────────────
+//
+// Assembled by the Control Plane before calling the Policy Executor.
+// All inputs are immutable and self-contained — no callbacks, no lookups.
+
+message PolicyContext {
+    ClusterSnapshot cluster           = 1;
+    RoomState       room              = 2;  // current room state (if applicable)
+    PolicyConfig    config            = 3;  // static policy config from TOML [policy] section
+    int64           timestamp_unix_ms = 4;
+}
+
+message ClusterSnapshot {
+    repeated NodeCapacity nodes = 1;
+}
+
+message NodeCapacity {
+    string     node_id               = 1;
+    string     region                = 2;
+    string     data_center           = 3;
+    float      cpu_load_pct          = 4;
+    uint32     active_streams        = 5;
+    float      egress_bandwidth_gbps = 6;
+    uint32     active_rooms          = 7;
+    uint32     active_peers          = 8;
+    NodeHealth health                = 9;
+    float      estimated_rtt_ms      = 10;  // RTT from peer's region to this node
+}
+
+message RoomState {
+    string                   room_id      = 1;
+    RoomConfig               config       = 2;
+    repeated ParticipantInfo participants = 3;
+    repeated RelayEdge       relay_edges  = 4;
+    uint64                   version      = 5;
+}
+
+message RoomConfig {
+    PlacementStrategy   placement_strategy    = 1;
+    uint32              co_location_threshold = 2;  // default: 8
+    uint32              max_participants      = 3;  // 0 = unlimited
+    uint32              jitter_buffer_ms      = 4;
+    map<string, string> policy_hints          = 5;
+}
+
+message ParticipantInfo {
+    string             peer_id           = 1;
+    string             node_id           = 2;
+    repeated TrackInfo publisher_tracks  = 3;
+    PeerState          state             = 4;
+    string             region            = 5;  // estimated from IP or explicit from client
+    int64              joined_at_unix_ms = 6;
+    bool               is_idle           = 7;  // has not published in > 10 s
+}
+
+message TrackInfo {
+    string                  track_id         = 1;
+    MediaKind               kind             = 2;
+    uint32                  ssrc             = 3;
+    uint32                  bitrate_kbps     = 4;
+    repeated SimulcastLayer available_layers = 5;
+}
+
+message SimulcastLayer {
+    uint32 spatial_layer  = 1;  // 0=low, 1=medium, 2=high
+    uint32 temporal_layer = 2;
+    uint32 bitrate_kbps   = 3;
+}
+
+message RelayEdge {
+    string          from_node = 1;
+    string          to_node   = 2;
+    repeated uint32 ssrcs     = 3;  // SSRCs being relayed on this edge
+}
+
+message PolicyConfig {
+    map<string, string> values = 1;  // free-form key-value from TOML [policy] section
+}
+
+// ── PlacementPolicy ───────────────────────────────────────────────────────────
+//
+// Called when a new participant joins a room to decide which SFU node to
+// place them on.
+
+message PeerInfo {
+    string    peer_id    = 1;
+    string    region     = 2;  // estimated from IP or explicit from client
+    MediaKind publishing = 3;  // AUDIO | VIDEO | NONE (subscribe-only)
+}
+
+message PlacementRequest {
+    PolicyContext context = 1;
+    PeerInfo      peer    = 2;  // joining peer
+}
+
+message PlacementDecision {
+    string          node_id = 1;  // must be NODE_HEALTH_ALIVE in ClusterSnapshot
+    string          reason  = 2;  // human-readable rationale (for audit log)
+    PlacementReason code    = 3;
+}
+
+// ── SubscriptionPolicy ────────────────────────────────────────────────────────
+//
+// Computes which publisher tracks a subscriber should receive and at what
+// quality configuration.
+
+message SubscriptionRequest {
+    PolicyContext context       = 1;
+    string        subscriber_id = 2;
+}
+
+message SubscriptionEntry {
+    string         track_id     = 1;
+    string         publisher_id = 2;
+    bool           active       = 3;
+    SimulcastLayer max_layer    = 4;  // maximum simulcast layer to receive
+    uint32         priority     = 5;  // higher = forwarded first when BW is limited
+}
+
+message SubscriptionPlan {
+    repeated SubscriptionEntry entries = 1;
+}
+
+// ── LayerHintPolicy ───────────────────────────────────────────────────────────
+//
+// Recommends a simulcast layer for a specific subscriber receiving a specific
+// publisher's track. Advisory only — the data plane may override downward.
+
+message LayerHintRequest {
+    PolicyContext context                  = 1;
+    string        subscriber_id            = 2;
+    string        track_id                 = 3;
+    uint32        available_bandwidth_kbps = 4;  // current BWE from TWCC / REMB
+}
+
+message LayerHintResponse {
+    SimulcastLayer recommended_layer = 1;
+}
+
+// ── RebalancingPolicy ─────────────────────────────────────────────────────────
+//
+// Evaluated on capacity threshold crossings or periodic intervals. Decides
+// whether rebalancing is needed and produces a migration plan.
+
+message RebalancingEvalRequest {
+    PolicyContext      context      = 1;
+    string             trigger_node = 2;  // node that triggered the evaluation
+    RebalancingTrigger trigger      = 3;
+}
+
+message MigrationRequest {
+    string peer_id   = 1;
+    string from_node = 2;
+    string to_node   = 3;
+    string reason    = 4;
+}
+
+message RebalancingDecision {
+    bool                      should_rebalance = 1;
+    repeated MigrationRequest migrations       = 2;
+    string                    reason           = 3;
+}
+
+// ── CascadeRoutingPolicy ──────────────────────────────────────────────────────
+//
+// Selects the relay path from a publisher's node to a subscriber's node.
+// Platform enforces: len(hops) <= 3 (max 2 intermediate hops).
+
+message CascadePathRequest {
+    PolicyContext context         = 1;
+    string        publisher_node  = 2;
+    string        subscriber_node = 3;
+}
+
+message RelayPath {
+    // hops[0] = publisher_node, hops[last] = subscriber_node.
+    // Intermediate hops (if any) are relay-only nodes.
+    repeated string hops   = 1;
+    string          reason = 2;
+}
+
+// ── EvictionPolicy ────────────────────────────────────────────────────────────
+//
+// Ranks participants for eviction when a node is at capacity or being drained.
+
+message PeerStats {
+    string peer_id              = 1;
+    bool   is_idle              = 2;  // no active publish tracks > 10 s
+    bool   is_audio_only        = 3;
+    uint32 publish_bitrate_kbps = 4;
+    int64  joined_at_unix_ms    = 5;
+    uint32 subscriber_count     = 6;  // how many others subscribe to this peer
+}
+
+message EvictionRequest {
+    PolicyContext      context = 1;
+    string             node_id = 2;
+    repeated PeerStats peers   = 3;  // peers currently on the node
+}
+
+message EvictionRanking {
+    repeated string peer_ids = 1;  // ordered: evict first to last
+}
+
+// ── PolicyService — the gRPC service the Policy Executor must implement ────────
+//
+// Unimplemented methods should return gRPC status UNIMPLEMENTED.
+// The Control Plane falls back to builtin_default for any UNIMPLEMENTED response.
+
+service PolicyService {
+    rpc EvaluatePlacement    (PlacementRequest)        returns (PlacementDecision);
+    rpc ComputeSubscriptions (SubscriptionRequest)     returns (SubscriptionPlan);
+    rpc RecommendLayer       (LayerHintRequest)        returns (LayerHintResponse);
+    rpc EvaluateRebalancing  (RebalancingEvalRequest)  returns (RebalancingDecision);
+    rpc SelectCascadePath    (CascadePathRequest)      returns (RelayPath);
+    rpc RankEvictions        (EvictionRequest)         returns (EvictionRanking);
+}

@@ -1,0 +1,150 @@
+syntax = "proto3";
+package sfu.admin;
+
+// ── AdminService — operator-facing cluster management gRPC API ────────────────
+//
+// Exposed alongside the HTTP REST admin endpoints.
+// All mutating RPCs require operator authentication (configured via TOML).
+
+service AdminService {
+    // Return a full cluster snapshot: nodes, active rooms, relay topology.
+    rpc GetClusterState  (GetClusterStateRequest)  returns (ClusterStateResponse);
+
+    // Gracefully drain all participants from a node (planned migration).
+    // Participants are migrated wave-by-wave per the rebalancing config.
+    rpc DrainNode        (DrainNodeRequest)         returns (AdminAck);
+
+    // Override capacity hints for a specific node.
+    // Used to reserve headroom or reduce load on a node without draining it.
+    rpc SetNodeCapacity  (SetNodeCapacityRequest)   returns (AdminAck);
+
+    // Manually trigger a rebalancing evaluation across the cluster
+    // (or scoped to a single node).
+    rpc TriggerRebalance (TriggerRebalanceRequest)  returns (RebalanceResponse);
+
+    // Return the topology of a specific room: participants, tracks, relay graph.
+    rpc GetRoom          (GetRoomRequest)           returns (RoomResponse);
+
+    // Force-evict a single participant from a room.
+    // An ICE restart signal is sent to the client.
+    rpc ForceEvict       (ForceEvictRequest)        returns (AdminAck);
+
+    // Signal the Policy Executor to hot-reload its policy implementations.
+    // Optionally redirects the Control Plane to a new executor endpoint.
+    rpc ReloadPolicy     (ReloadPolicyRequest)      returns (AdminAck);
+}
+
+// ── Shared types ──────────────────────────────────────────────────────────────
+
+message AdminAck {
+    bool   ok           = 1;
+    string error_detail = 2;  // empty if ok = true
+}
+
+// ── GetClusterState ───────────────────────────────────────────────────────────
+
+message GetClusterStateRequest {}
+
+message NodeSummary {
+    string node_id               = 1;
+    string advertise_addr        = 2;
+    string region                = 3;
+    string data_center           = 4;
+    float  cpu_load_pct          = 5;
+    uint32 active_peers          = 6;
+    uint32 active_rooms          = 7;
+    float  egress_bandwidth_gbps = 8;
+    string health                = 9;  // "ALIVE" | "SUSPECT" | "DEAD"
+}
+
+message RelayEdgeSummary {
+    string          from_node = 1;
+    string          to_node   = 2;
+    repeated uint32 ssrcs     = 3;  // SSRCs currently relayed on this edge
+}
+
+message ClusterStateResponse {
+    repeated NodeSummary      nodes               = 1;
+    repeated string           room_ids            = 2;
+    repeated RelayEdgeSummary relay_graph         = 3;
+    int64                     snapshot_at_unix_ms = 4;
+}
+
+// ── DrainNode ─────────────────────────────────────────────────────────────────
+
+message DrainNodeRequest {
+    // Node to drain. Must be registered and in ALIVE or SUSPECT state.
+    string node_id = 1;
+}
+
+// ── SetNodeCapacity ───────────────────────────────────────────────────────────
+
+message SetNodeCapacityRequest {
+    string node_id = 1;
+    // Hard cap on concurrent active streams for this node.
+    // 0 = clear the override; the node uses its own reported limit.
+    uint32 max_streams_override = 2;
+    // Fraction of CPU to reserve as headroom (0.0–1.0).
+    // The placement engine treats effective capacity as cpu_load × (1 - reserved_cpu_fraction).
+    float  reserved_cpu_fraction = 3;
+}
+
+// ── TriggerRebalance ──────────────────────────────────────────────────────────
+
+message TriggerRebalanceRequest {
+    // Scope rebalancing to a specific node.
+    // Empty string = evaluate the entire cluster.
+    string node_id = 1;
+}
+
+message MigrationSummary {
+    string peer_id   = 1;
+    string from_node = 2;
+    string to_node   = 3;
+    string reason    = 4;
+}
+
+message RebalanceResponse {
+    bool                      rebalancing_triggered = 1;
+    repeated MigrationSummary migrations            = 2;
+    string                    reason                = 3;  // why rebalancing was or was not triggered
+}
+
+// ── GetRoom ───────────────────────────────────────────────────────────────────
+
+message GetRoomRequest {
+    string room_id = 1;
+}
+
+message ParticipantSummary {
+    string          peer_id              = 1;
+    string          node_id              = 2;
+    string          state                = 3;  // "CONNECTING"|"ACTIVE"|"MIGRATING"|"LEAVING"
+    int64           joined_at_unix_ms    = 4;
+    repeated string track_ids            = 5;
+    repeated string subscribed_track_ids = 6;
+}
+
+message RoomResponse {
+    string                      room_id      = 1;
+    repeated ParticipantSummary participants = 2;
+    repeated RelayEdgeSummary   relay_graph  = 3;
+    uint64                      version      = 4;
+}
+
+// ── ForceEvict ────────────────────────────────────────────────────────────────
+
+message ForceEvictRequest {
+    string room_id = 1;
+    string peer_id = 2;
+    string reason  = 3;  // human-readable operator note (recorded in audit log)
+}
+
+// ── ReloadPolicy ──────────────────────────────────────────────────────────────
+
+message ReloadPolicyRequest {
+    // If set, the Control Plane reconnects to this endpoint for future policy calls.
+    // If empty, it reconnects to the currently configured endpoint (useful for
+    // in-place restarts of the Policy Executor on the same socket/port).
+    string new_endpoint = 1;
+}
