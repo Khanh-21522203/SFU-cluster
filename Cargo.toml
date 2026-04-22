@@ -73,6 +73,7 @@ sha1 = "0.10"
 dtls = { version = "0.17", features = ["pem"] }
 webrtc-util = "0.17"
 sha2 = "0.10"
+axum = "0.7"
 
 [build-dependencies]
 tonic-build = "0.12"
