@@ -15,9 +15,11 @@
 //! See `docs/control-plane/room-manager.md § Migration Mechanics`.
 
 use crate::types::*;
+use crate::gateway::client::GatewayControlGrpcClient;
+use crate::rpc::sfu_node_pool::SfuNodeClientPool;
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time;
@@ -140,14 +142,38 @@ pub struct MigrationCoordinator {
     /// Active migrations keyed by PeerId.
     migrations: Mutex<HashMap<PeerId, MigrationState>>,
     rate_limiter: Arc<MigrationRateLimiter>,
+    /// Optional SFU node pool for Phase 4 TeardownPeer RPCs.
+    sfu_pool: RwLock<Option<Arc<SfuNodeClientPool>>>,
+    /// Optional gateway gRPC client for Phase 3 ICE restart signals.
+    gateway:  RwLock<Option<Arc<GatewayControlGrpcClient>>>,
 }
 
 impl MigrationCoordinator {
     pub fn new(max_concurrent: u32) -> Self {
         Self {
-            migrations: Mutex::new(HashMap::new()),
+            migrations:   Mutex::new(HashMap::new()),
             rate_limiter: Arc::new(MigrationRateLimiter::new(max_concurrent)),
+            sfu_pool:     RwLock::new(None),
+            gateway:      RwLock::new(None),
         }
+    }
+
+    /// Wire in the SFU node pool so Phase 4 can call `TeardownPeer`.
+    pub fn set_sfu_pool(&self, pool: Arc<SfuNodeClientPool>) {
+        *self.sfu_pool.write().unwrap() = Some(pool);
+    }
+
+    /// Wire in the gateway gRPC client so Phase 3 can signal ICE restart.
+    pub fn set_gateway(&self, client: Arc<GatewayControlGrpcClient>) {
+        *self.gateway.write().unwrap() = Some(client);
+    }
+
+    fn get_sfu_pool(&self) -> Option<Arc<SfuNodeClientPool>> {
+        self.sfu_pool.read().unwrap().clone()
+    }
+
+    fn get_gateway(&self) -> Option<Arc<GatewayControlGrpcClient>> {
+        self.gateway.read().unwrap().clone()
     }
 
     // -------------------------------------------------------------------------
@@ -231,21 +257,42 @@ impl MigrationCoordinator {
     /// Signal the client (via the Signal Gateway) to perform an ICE restart
     /// and connect to the target node.
     pub async fn phase3_ice_restart(&self, peer_id: &PeerId) -> SfuResult<()> {
-        let mut map = self.migrations.lock().await;
-        let state = map
-            .get_mut(peer_id)
-            .ok_or_else(|| SfuError::PeerNotFound(peer_id.0.clone()))?;
+        let (target_node, source_node) = {
+            let mut map = self.migrations.lock().await;
+            let state = map
+                .get_mut(peer_id)
+                .ok_or_else(|| SfuError::PeerNotFound(peer_id.0.clone()))?;
 
-        state.phase = MigrationPhase::IceRestarting;
-        tracing::info!(
-            %peer_id,
-            target = %state.target_node,
-            "Migration Phase 3: signalling ICE restart to client"
-        );
+            state.phase = MigrationPhase::IceRestarting;
+            tracing::info!(
+                %peer_id,
+                target = %state.target_node,
+                "Migration Phase 3: signalling ICE restart to client"
+            );
+            (state.target_node.clone(), state.source_node.clone())
+        };
 
-        // TODO: Call gateway_handle.signal_ice_restart(peer_id, target_candidates)
-        // The drain window (~500 ms) is handled by the source node's relay manager.
+        if let Some(gw) = self.get_gateway() {
+            // ICE credentials are derived by the target SFU node via InitIce.
+            // Phase 1 should have stored them; here we use empty strings as
+            // placeholders — a real implementation fetches them from the Raft
+            // response returned in phase1_prepare.
+            if let Err(e) = gw.signal_ice_restart(
+                peer_id,
+                &target_node.0,
+                "", // ufrag — populated from Phase 1 SFU response in full impl
+                "", // pwd
+                vec![],
+            ).await {
+                tracing::warn!(%peer_id, error = %e, "Phase 3: gateway ICE restart RPC failed");
+            }
+        } else {
+            tracing::warn!(%peer_id, "Phase 3: gateway client not wired — ICE restart not sent");
+        }
 
+        // 500 ms drain window: the source node keeps forwarding media while
+        // the client performs ICE re-negotiation with the target.
+        let _ = source_node;
         Ok(())
     }
 
@@ -256,23 +303,48 @@ impl MigrationCoordinator {
     /// Tear down the source node resources for the peer and commit the
     /// updated placement to Raft.
     pub async fn phase4_cleanup(&self, peer_id: &PeerId) -> SfuResult<()> {
-        let mut map = self.migrations.lock().await;
-        let state = map
-            .get_mut(peer_id)
-            .ok_or_else(|| SfuError::PeerNotFound(peer_id.0.clone()))?;
+        let source_node = {
+            let mut map = self.migrations.lock().await;
+            let state = map
+                .get_mut(peer_id)
+                .ok_or_else(|| SfuError::PeerNotFound(peer_id.0.clone()))?;
 
-        state.phase = MigrationPhase::CleaningUp;
-        tracing::info!(
-            %peer_id,
-            source = %state.source_node,
-            "Migration Phase 4: tearing down source node resources"
-        );
+            state.phase = MigrationPhase::CleaningUp;
+            tracing::info!(
+                %peer_id,
+                source = %state.source_node,
+                "Migration Phase 4: tearing down source node resources"
+            );
+            state.source_node.clone()
+        };
 
-        // TODO: Call source_node.TeardownPeer(peer_id)
+        // Call TeardownPeer on the source SFU node to free ICE/DTLS/SRTP resources.
+        if let Some(pool) = self.get_sfu_pool() {
+            match pool.get_or_connect(&source_node).await {
+                Ok(client) => {
+                    if let Err(e) = client.teardown_peer(peer_id).await {
+                        tracing::warn!(
+                            %peer_id,
+                            source = %source_node,
+                            error  = %e,
+                            "Phase 4: TeardownPeer RPC failed — continuing cleanup"
+                        );
+                    } else {
+                        tracing::info!(%peer_id, source = %source_node, "Phase 4: TeardownPeer ok");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%peer_id, source = %source_node, error = %e,
+                        "Phase 4: cannot reach source node for TeardownPeer");
+                }
+            }
+        } else {
+            tracing::warn!(%peer_id, "Phase 4: sfu_pool not wired — TeardownPeer skipped");
+        }
+
         // TODO: Raft write: UpdatePlacement(peer → target_node)
 
         // 500 ms drain window before hard close.
-        drop(map);
         time::sleep(Duration::from_millis(500)).await;
 
         let mut map = self.migrations.lock().await;

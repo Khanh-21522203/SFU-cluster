@@ -237,17 +237,28 @@ impl NodeHealthMonitor {
     // -------------------------------------------------------------------------
 
     async fn poll_rebalancing(&self) {
-        let cluster = self.state_store.get_cluster_snapshot();
+        // Read capacity directly from the heartbeat record map (populated on every
+        // gRPC heartbeat from each SFU node) rather than from the gossip cache so
+        // the RebalancingEvaluator's CPU-observation sliding window actually fills
+        // up over time and can trigger waves.
+        let snapshots: Vec<NodeCapacity> = {
+            let hb = self.heartbeats.lock().expect("nhm heartbeats lock");
+            hb.values()
+                .filter(|r| r.capacity.health == NodeHealth::Alive)
+                .map(|r| r.capacity.clone())
+                .collect()
+        };
 
-        for node in &cluster.nodes {
-            if node.health != NodeHealth::Alive {
-                continue;
-            }
-
+        for cap in &snapshots {
             self.rebalancing
-                .observe_capacity(node, &*self.room_manager)
+                .observe_capacity(cap, &*self.room_manager)
                 .await;
         }
+
+        tracing::trace!(
+            nodes = snapshots.len(),
+            "NHM: rebalancing poll complete"
+        );
     }
 
     // -------------------------------------------------------------------------

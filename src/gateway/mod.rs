@@ -20,6 +20,7 @@
 //! ```
 
 pub mod auth;
+pub mod client;
 pub mod grpc;
 pub mod notify;
 pub mod rate_limiter;
