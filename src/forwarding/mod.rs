@@ -20,6 +20,7 @@ pub mod jitter_buffer;
 pub mod rtcp;
 pub mod pipeline;
 pub mod rtp_ext;
+pub mod bwe;
 
 pub use subscription_table::{SubscriptionTable, SubscriptionTableHandle, EgressEntry};
 pub use router::{RtpRouter, RtpPacket, RouteResult};

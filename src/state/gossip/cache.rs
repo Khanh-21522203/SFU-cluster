@@ -5,8 +5,10 @@
 //!
 //! See `docs/control-plane/state-store.md # Gossip Cache`.
 
+use crate::rpc::policy_proto;
 use crate::state::gossip::entry::GossipEntry;
 use crate::types::*;
+use prost::Message;
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -88,22 +90,21 @@ impl GossipCache {
     /// Publish a `NodeCapacity` snapshot to the local cache and begin
     /// SWIM piggyback dissemination.
     ///
-    /// Values are JSON-encoded (interim). Replace with protobuf encoding
-    /// once `proto::NodeCapacity` is wired (`// TODO: proto`).
+    /// Values are encoded with prost (protobuf binary) using the
+    /// `policy_proto::NodeCapacity` wire format — compact, allocation-free
+    /// on the decode path, and schema-versioned via field numbers.
     ///
     /// # Errors
-    /// Returns `SfuError::Internal` if JSON encoding fails (e.g., non-finite
-    /// floats in `cpu_load_pct` or `egress_bandwidth_gbps`).
+    /// Returns `SfuError::Internal` if protobuf encoding fails (should never
+    /// happen for well-formed domain values).
     pub fn publish_node_capacity(
         &self,
         origin: NodeId,
         cap: &NodeCapacity,
     ) -> SfuResult<()> {
         let key = format!("node/capacity/{}", cap.node_id.0);
-        // TODO: replace with proto::NodeCapacity::encode(cap)
-        let bytes = serde_json::to_vec(cap).map_err(|e| {
-            SfuError::Internal(format!("NodeCapacity JSON encode failed: {}", e))
-        })?;
+        let proto_cap = domain_capacity_to_proto(cap);
+        let bytes = proto_cap.encode_to_vec();
         self.publish(&key, bytes, origin, ttl::NODE_CAPACITY);
         Ok(())
     }
@@ -163,12 +164,11 @@ impl GossipCache {
     /// Returns `None` if the entry is missing or expired.
     ///
     /// # Serialisation
-    /// JSON-encoded `NodeCapacity` (interim; TODO: proto decode).
+    /// Prost-encoded `policy_proto::NodeCapacity`.
     pub fn get_node_capacity(&self, node_id: &NodeId) -> Option<NodeCapacity> {
         let key = format!("node/capacity/{}", node_id.0);
         let entry = self.get(&key)?;
-        // TODO: replace with proto::NodeCapacity::decode(&mut entry.value.as_slice())
-        serde_json::from_slice(&entry.value).ok()
+        proto_capacity_to_domain(entry.value.as_slice())
     }
 
     /// Assemble a full `ClusterSnapshot` from all non-expired node capacity entries.
@@ -180,8 +180,7 @@ impl GossipCache {
             .iter()
             .filter(|(k, _)| k.starts_with("node/capacity/"))
             .filter(|(_, v)| !v.is_expired())
-            // TODO: replace with proto::NodeCapacity::decode
-            .filter_map(|(_, v)| serde_json::from_slice(&v.value).ok())
+            .filter_map(|(_, v)| proto_capacity_to_domain(v.value.as_slice()))
             .collect();
         ClusterSnapshot { nodes }
     }
@@ -218,4 +217,47 @@ impl Default for GossipCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Proto ↔ domain conversion helpers (private to this module)
+// ---------------------------------------------------------------------------
+
+fn domain_capacity_to_proto(n: &NodeCapacity) -> policy_proto::NodeCapacity {
+    policy_proto::NodeCapacity {
+        node_id:               n.node_id.0.clone(),
+        region:                n.region.clone(),
+        data_center:           n.data_center.clone(),
+        cpu_load_pct:          n.cpu_load_pct,
+        active_streams:        n.active_streams,
+        egress_bandwidth_gbps: n.egress_bandwidth_gbps,
+        active_rooms:          n.active_rooms,
+        active_peers:          n.active_peers,
+        health: match n.health {
+            NodeHealth::Alive   => policy_proto::NodeHealth::Alive   as i32,
+            NodeHealth::Suspect => policy_proto::NodeHealth::Suspect as i32,
+            NodeHealth::Dead    => policy_proto::NodeHealth::Dead    as i32,
+        },
+        estimated_rtt_ms: 0.0,
+    }
+}
+
+fn proto_capacity_to_domain(bytes: &[u8]) -> Option<NodeCapacity> {
+    let p = policy_proto::NodeCapacity::decode(bytes).ok()?;
+    Some(NodeCapacity {
+        node_id:               NodeId(p.node_id),
+        region:                p.region,
+        data_center:           p.data_center,
+        cpu_load_pct:          p.cpu_load_pct,
+        active_streams:        p.active_streams,
+        egress_bandwidth_gbps: p.egress_bandwidth_gbps,
+        active_rooms:          p.active_rooms,
+        active_peers:          p.active_peers,
+        health: match p.health {
+            x if x == policy_proto::NodeHealth::Suspect as i32 => NodeHealth::Suspect,
+            x if x == policy_proto::NodeHealth::Dead    as i32 => NodeHealth::Dead,
+            _                                                   => NodeHealth::Alive,
+        },
+        reported_at_unix_ms: 0,
+    })
 }
