@@ -32,7 +32,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
-use crate::forwarding::router::{RtpPacket, RtpRouter, UdpSender, NoopUdpSender, ForwardingMetrics};
+use crate::forwarding::router::{RtpPacket, RtpRouter, UdpSender, NoopUdpSender, ForwardingMetrics, RelayEgressSender};
 use crate::forwarding::srtp::SrtpSessionPool;
 use crate::forwarding::subscription_table::SubscriptionTableHandle;
 use crate::forwarding::ssrc_rewriter::SsrcRewriterMap;
@@ -331,6 +331,15 @@ impl ForwardingPipeline {
     /// Call `spawn_transport_event_handler()` to wire events back.
     pub fn set_transport_manager(&mut self, mgr: PeerTransportManager) {
         self.transport_mgr = Some(Arc::new(Mutex::new(mgr)));
+    }
+
+    /// Attach a relay egress sender for cross-node subscriber forwarding.
+    ///
+    /// Call once at startup after `RelayConnectionManager::new()` returns.
+    /// Packets destined for a `relay_node` egress entry will be dispatched
+    /// through the QUIC relay rather than silently dropped.
+    pub fn set_relay_sender(&mut self, sender: Arc<dyn RelayEgressSender>) {
+        self.router.set_relay_sender(sender);
     }
 
     /// Spawn a task that consumes `TransportEvent`s emitted by the transport

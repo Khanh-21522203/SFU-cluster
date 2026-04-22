@@ -265,16 +265,11 @@ impl RtpRouter {
     /// Attach a relay egress sender for remote-subscriber support.
     ///
     /// Call this once at startup after `RelayConnectionManager::new()` returns.
-    pub fn set_relay_sender(&self, sender: Arc<dyn RelayEgressSender>) {
-        // SAFETY: interior mutability via a one-time swap at startup only.
-        // Using `once_cell` would be cleaner but adds a dep; using an
-        // UnsafeCell is ugly. For now we do a static Arc swap via a Mutex.
-        // This is startup-only so contention is zero.
-        //
-        // In practice: just rebuild the RtpRouter with the relay_sender set.
-        // This method is a placeholder — the forwarding engine is typically
-        // constructed with all deps known at startup via `ForwardingPipeline::with_config`.
-        drop(sender); // will be properly threaded via with_config in pipeline.rs
+    /// After this call every packet destined for a `relay_node` subscriber will
+    /// be dispatched through the QUIC relay layer instead of being silently dropped.
+    pub fn set_relay_sender(&mut self, sender: Arc<dyn RelayEgressSender>) {
+        self.relay_sender = Some(sender);
+        tracing::info!("relay: egress sender attached — cross-node forwarding enabled");
     }
 
     // -----------------------------------------------------------------------
