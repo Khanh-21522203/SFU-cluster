@@ -1,6 +1,6 @@
 # SFU Cluster Platform — Documentation
 
-> **Version:** 0.1 (Draft) · **Last Updated:** 2026-04-19
+> **Version:** 0.1 (Draft) · **Last Updated:** 2026-04-23
 
 Welcome to the SFU Cluster Platform documentation. This project is a **backend-only**, distributed Selective Forwarding Unit (SFU) cluster for real-time audio/video communication built in Rust. It provides a highly optimized media forwarding core, a control plane for room placement and participant routing, and a clean policy framework that lets engineers customize routing algorithms without touching the media hot path.
 
@@ -15,6 +15,8 @@ flowchart TB
     README --> ARCH["🏛 architecture.md\nC4 model: Context → Containers → Components\nData flows · Invariants · Concurrency\nDesign decisions · Configuration"]
 
     README --> COMP["⚙️ components.md\nDetailed spec for every component:\nSignal Gateway · Room Manager · Subscription Engine\nPolicy Executor · Node Health Monitor · Cluster Admin"]
+
+    README --> EVT["⚡ event-architecture.md\nAll async event buses · Channel types\nTransport → Forwarding · Raft → SE\nRoom events · Node deaths · Hot-path exceptions"]
 
     README --> DPGroup["📡 data-plane/"]
     DPGroup --> FWD["forwarding.md\nRTP/RTCP forwarding engine\nSubscription Table (RCU) · SRTP · NACK/PLI\nSimulcast layer gating · SSRC rewriting"]
@@ -39,6 +41,7 @@ flowchart TB
 |---|---|
 | [architecture.md](./architecture.md) | **Start here.** Full system overview using the C4 model. Understand system boundaries, data/control plane separation, all data flows, core invariants, concurrency model, design decisions, and configuration. |
 | [components.md](./components.md) | Deep-dive into each control-plane component. Read when implementing or debugging a specific service. |
+| [event-architecture.md](./event-architecture.md) | All async event buses: `mpsc` vs `broadcast` choice rationale, every channel's producer/consumer, the packet demux flow, hot-path exceptions, and a checklist for adding new buses. Read before adding any new cross-subsystem interaction. |
 
 ### Data Plane
 
