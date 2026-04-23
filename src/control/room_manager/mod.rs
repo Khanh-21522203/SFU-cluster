@@ -657,11 +657,22 @@ impl RoomManager {
         let mut cluster = self.state_store.get_cluster_snapshot();
         cluster.nodes.retain(|n| &n.node_id != failed_node);
 
-        for peer_id in orphaned {
+        for peer_id in &orphaned {
+            // Derive the media kind from the participant's existing tracks in
+            // the topology — any video track means the peer is a video publisher.
+            let participant = topology.participants.get(*peer_id);
+            let publishing = participant
+                .and_then(|p| {
+                    let has_video = p.publisher_tracks.iter()
+                        .any(|t| t.kind == MediaKind::Video);
+                    if has_video { Some(MediaKind::Video) } else { None }
+                })
+                .unwrap_or(MediaKind::Audio);
+
             let peer_info = PeerInfo {
-                peer_id:    peer_id.clone(),
+                peer_id:    (*peer_id).clone(),
                 region:     String::new(),
-                publishing: MediaKind::Audio, // TODO: preserve from topology
+                publishing,
             };
 
             let context = build_placement_context(
@@ -695,7 +706,7 @@ impl RoomManager {
                                 Ok((_, ice_candidates)) => {
                                     // Signal affected peer to restart ICE on the new node.
                                     let _ = self.event_tx.send(RoomEvent::IceRestartRequired {
-                                        peer_id:        peer_id.clone(),
+                                        peer_id:        (*peer_id).clone(),
                                         ice_candidates,
                                     });
                                 }

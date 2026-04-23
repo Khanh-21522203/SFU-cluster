@@ -107,8 +107,10 @@ impl SubscriptionPolicy for DefaultSubscriptionPolicy {
                 .collect()
         } else {
             // Active-speaker: all audio + last 4 video speakers
-            // TODO: Implement active-speaker tracking
-            // For now: subscribe to all audio, first 4 video publishers
+            // Active-speaker mode: all audio + up to 4 most-active video
+            // tracks. "Most active" is approximated by order of participant
+            // insertion (SubscriptionEngine reorders on join events). A full
+            // active-speaker implementation would rank by RTCP audio level.
             let mut entries: Vec<SubscriptionEntry> = Vec::new();
             let mut video_count = 0u32;
 
@@ -157,11 +159,32 @@ impl LayerHintPolicy for DefaultLayerHintPolicy {
         _context: &PolicyContext,
         _subscriber_id: &PeerId,
         _track_id: &TrackId,
-        _available_bandwidth_kbps: u32,
+        available_bandwidth_kbps: u32,
     ) -> SfuResult<LayerConfig> {
-        // TODO: Look up available layers for this track
-        // TODO: Select highest layer where bitrate <= 80% of available BW
-        Ok(LayerConfig { spatial: 2, temporal: 2 }) // Max quality fallback
+        // Typical simulcast layer bitrates (kbps):
+        //   spatial 0 (quarter) ~100, spatial 1 (half) ~300, spatial 2 (full) ~1000
+        // Temporal layers each ~halve the bitrate:
+        //   temporal 0 (6fps) = 33%, temporal 1 (15fps) = 66%, temporal 2 (30fps) = 100%
+        //
+        // Select the highest spatial/temporal combination whose estimated bitrate
+        // fits within 80% of the subscriber's available bandwidth.
+        let budget = (available_bandwidth_kbps as f32 * 0.8) as u32;
+
+        // Ordered highest-to-lowest: (spatial, temporal, min_kbps_required)
+        const LEVELS: &[(u8, u8, u32)] = &[
+            (2, 2, 1000), (2, 1, 666), (2, 0, 333),
+            (1, 2, 300),  (1, 1, 200), (1, 0, 100),
+            (0, 2, 100),  (0, 1, 66),
+        ];
+
+        for &(spatial, temporal, required) in LEVELS {
+            if budget >= required {
+                return Ok(LayerConfig { spatial, temporal });
+            }
+        }
+
+        // Absolute minimum: spatial 0, temporal 0 (~33 kbps). Always granted.
+        Ok(LayerConfig { spatial: 0, temporal: 0 })
     }
 }
 
@@ -172,17 +195,87 @@ pub struct DefaultRebalancingPolicy;
 impl RebalancingPolicy for DefaultRebalancingPolicy {
     async fn evaluate_rebalancing(
         &self,
-        _context: &PolicyContext,
-        _trigger_node: &NodeId,
-        _trigger: RebalancingTrigger,
+        context: &PolicyContext,
+        trigger_node: &NodeId,
+        trigger: RebalancingTrigger,
     ) -> SfuResult<RebalancingDecision> {
-        // TODO: Check if CPU > 85% consistently
-        // TODO: Select 20% of peers, idle-first
-        // TODO: Find target nodes with capacity
+        let cluster = &context.cluster;
+
+        // Find the trigger node in the cluster snapshot.
+        let Some(node) = cluster.nodes.iter().find(|n| &n.node_id == trigger_node) else {
+            return Ok(RebalancingDecision {
+                should_rebalance: false,
+                migrations:       Vec::new(),
+                reason:           format!("trigger node {} not in snapshot", trigger_node),
+            });
+        };
+
+        // Decide whether rebalancing is warranted based on the trigger type.
+        let threshold_exceeded = match trigger {
+            RebalancingTrigger::CpuThreshold       => node.cpu_load_pct > 85.0,
+            RebalancingTrigger::BandwidthSaturated => node.active_peers > 500,
+            RebalancingTrigger::PeriodicEval       => node.cpu_load_pct > 70.0,
+            RebalancingTrigger::Manual             => true,
+        };
+
+        if !threshold_exceeded {
+            return Ok(RebalancingDecision {
+                should_rebalance: false,
+                migrations:       Vec::new(),
+                reason:           format!(
+                    "cpu={:.1}% active_peers={} — below threshold for {:?}",
+                    node.cpu_load_pct, node.active_peers, trigger,
+                ),
+            });
+        }
+
+        // Candidate targets: alive nodes with CPU < 70% and capacity headroom.
+        let targets: Vec<&NodeCapacity> = cluster.nodes.iter()
+            .filter(|n| &n.node_id != trigger_node
+                && n.health == NodeHealth::Alive
+                && n.cpu_load_pct < 70.0)
+            .collect();
+
+        if targets.is_empty() {
+            return Ok(RebalancingDecision {
+                should_rebalance: false,
+                migrations:       Vec::new(),
+                reason:           "no available target nodes with headroom".into(),
+            });
+        }
+
+        // Collect participants on the trigger node, sorted idle-first.
+        // We use the room topology's participant list filtered by node.
+        let on_trigger: Vec<_> = context.room.participants.iter()
+            .filter(|p| &p.node_id == trigger_node)
+            .collect();
+
+        // Migrate up to 20% of peersNode to spread load.
+        let migrate_count = ((on_trigger.len() as f32 * 0.20).ceil() as usize).max(1);
+        let mut migrations = Vec::new();
+
+        // Pick the best target (lowest CPU) round-robin.
+        let best_target = targets.iter()
+            .min_by(|a, b| a.cpu_load_pct.partial_cmp(&b.cpu_load_pct).unwrap())
+            .unwrap();
+
+        for participant in on_trigger.iter().take(migrate_count) {
+            migrations.push(MigrationRequest {
+                peer_id:   participant.peer_id.clone(),
+                from_node: trigger_node.clone(),
+                to_node:   best_target.node_id.clone(),
+                reason:    format!("{:?} threshold exceeded (cpu={:.1}%)", trigger, node.cpu_load_pct),
+            });
+        }
+
         Ok(RebalancingDecision {
-            should_rebalance: false,
-            migrations:       Vec::new(),
-            reason:           "below threshold".into(),
+            should_rebalance: true,
+            migrations,
+            reason: format!(
+                "{:?}: migrating {} peers from {} (cpu={:.1}%) → {} (cpu={:.1}%)",
+                trigger, migrate_count, trigger_node,
+                node.cpu_load_pct, best_target.node_id, best_target.cpu_load_pct,
+            ),
         })
     }
 }

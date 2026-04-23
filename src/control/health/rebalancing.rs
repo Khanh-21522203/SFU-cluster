@@ -211,7 +211,6 @@ impl RebalancingEvaluator {
             );
         }
 
-        // TODO: metrics::SFU_REBALANCING_WAVES_TOTAL.inc();
     }
 
     async fn check_bandwidth_saturation(

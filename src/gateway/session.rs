@@ -233,13 +233,28 @@ pub async fn run_session(
                     continue;
                 }
 
+                // Detect the primary media kind from the SDP offer
+                // "m=audio" / "m=video" section lines. If both present (BUNDLE),
+                // Video takes priority since audio is always co-transported.
+                let publishing = {
+                    let has_video = offer_sdp.lines()
+                        .any(|l| l.trim_start().starts_with("m=video"));
+                    let has_audio = offer_sdp.lines()
+                        .any(|l| l.trim_start().starts_with("m=audio"));
+                    if has_video {
+                        crate::types::MediaKind::Video
+                    } else if has_audio {
+                        crate::types::MediaKind::Audio
+                    } else {
+                        crate::types::MediaKind::Video // default for tests with empty SDP
+                    }
+                };
+
                 // Call Room Manager.
                 let peer_info = crate::types::PeerInfo {
                     peer_id:    peer_id.clone(),
                     region:     String::new(),
-                    // Default: assume the peer is publishing video (includes audio).
-                    // TODO: parse media kind from the offer SDP.
-                    publishing: crate::types::MediaKind::Video,
+                    publishing,
                 };
                 match room_mgr.participant_join(&room_id, peer_info, offer_sdp).await {
                     Ok(JoinResponse { answer_sdp, ice_candidates, node_id }) => {

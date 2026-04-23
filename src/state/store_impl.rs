@@ -58,7 +58,7 @@ impl ClusterStateStoreImpl {
         Arc::clone(&self.gossip)
     }
 
-    /// Expose the Raft client for advanced operations (metrics, raw handle).
+    /// Expose the Raft client for advanced operations (advanced operations).
     ///
     /// Prefer `write_command` / `get_room_placement` for normal usage.
     pub fn raft_client(&self) -> Arc<SfuRaftClient> {

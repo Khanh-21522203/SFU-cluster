@@ -531,7 +531,7 @@ Every policy call is automatically instrumented by the Policy gRPC Client — no
 | `sfu_policy_timeout_total` | Counter | `policy_type` |
 | `sfu_policy_decision_audit` | Sampled structured log | `policy_type`, `room_id`, `decision`, `latency_ms` |
 
-Every policy call also emits an OpenTelemetry span:
+Every policy call also emits an tracing span:
 - Span name: `policy.{placement|subscription|layer_hint|rebalancing|cascade_routing|eviction}`
 - Attributes: `room_id`, `peer_id` (if applicable), `latency_ms`, `fallback_used`
 

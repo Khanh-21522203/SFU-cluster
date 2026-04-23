@@ -11,13 +11,11 @@
 //! | POST   | `/admin/drain/:node_id`     | Drain a node (planned migration)  |
 //! | POST   | `/admin/rebalance`          | Trigger manual cluster rebalance  |
 //! | POST   | `/admin/evict`              | Force-evict a single participant  |
-//! | GET    | `/metrics`                  | Prometheus scrape endpoint        |
 //!
 //! ## Authentication
-//! All `/admin/*` routes require an `Authorization: Bearer <token>` header
-//! matching `ADMIN_API_TOKEN` env var (or the compiled fallback, which MUST be
-//! changed in production). The `/metrics` endpoint is unauthenticated and
-//! should be firewalled to the Prometheus scraper IP.
+//! All routes require an `Authorization: Bearer <token>` header matching
+//! `ADMIN_API_TOKEN` env var (or the compiled fallback, which MUST be changed
+//! in production).
 //!
 //! See `docs/admin-api.md` for the full specification.
 
@@ -29,7 +27,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use prometheus::{Encoder, TextEncoder};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::net::SocketAddr;
@@ -61,12 +58,7 @@ type Shared = Arc<AdminAppState>;
 pub fn build_router(state: AdminAppState) -> Router {
     let shared = Arc::new(state);
 
-    // Prometheus endpoint — no auth.
-    let public = Router::new()
-        .route("/metrics", get(metrics_handler));
-
-    // Admin endpoints — auth middleware.
-    let admin = Router::new()
+    Router::new()
         .route("/admin/cluster",          get(cluster_state))
         .route("/admin/nodes",            get(list_nodes))
         .route("/admin/rooms",            get(list_rooms))
@@ -74,9 +66,8 @@ pub fn build_router(state: AdminAppState) -> Router {
         .route("/admin/drain/:node_id",   post(drain_node))
         .route("/admin/rebalance",        post(trigger_rebalance))
         .route("/admin/evict",            post(force_evict))
-        .route_layer(middleware::from_fn_with_state(shared.clone(), auth_middleware));
-
-    public.merge(admin).with_state(shared)
+        .route_layer(middleware::from_fn_with_state(shared.clone(), auth_middleware))
+        .with_state(shared)
 }
 
 /// Bind and serve the admin HTTP server until the process exits.
@@ -113,25 +104,6 @@ async fn auth_middleware(
         Some(t) if t == state.admin_token => next.run(request).await,
         _ => (StatusCode::UNAUTHORIZED, Json(json_err("unauthorized"))).into_response(),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Prometheus metrics (Gap 10)
-// ---------------------------------------------------------------------------
-
-async fn metrics_handler() -> Response {
-    let encoder = TextEncoder::new();
-    let families = prometheus::gather();
-    let mut buf = Vec::new();
-    if encoder.encode(&families, &mut buf).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "metrics encode failed").into_response();
-    }
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        buf,
-    )
-        .into_response()
 }
 
 // ---------------------------------------------------------------------------

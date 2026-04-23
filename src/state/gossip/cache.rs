@@ -112,6 +112,11 @@ impl GossipCache {
     /// Publish a `RoomTopologySnapshot` to the local cache and begin
     /// SWIM piggyback dissemination.
     ///
+    /// # Encoding
+    /// JSON via `serde_json`. Compact enough for gossip payloads (~1–3 KB).
+    /// A future migration to protobuf requires first defining the
+    /// `RoomTopologySnapshot` proto message in `proto/cluster.proto`.
+    ///
     /// # Errors
     /// Returns `SfuError::Internal` if JSON encoding fails.
     pub fn publish_room_topology(
@@ -120,7 +125,6 @@ impl GossipCache {
         snap: &RoomTopologySnapshot,
     ) -> SfuResult<()> {
         let key = format!("room/topology/{}", snap.room_id.0);
-        // TODO: replace with proto::RoomTopology::encode(snap)
         let bytes = serde_json::to_vec(snap).map_err(|e| {
             SfuError::Internal(format!("RoomTopologySnapshot JSON encode failed: {}", e))
         })?;
@@ -144,18 +148,14 @@ impl GossipCache {
 
     /// Read a room topology snapshot from the hot tier.
     ///
-    /// Returns `None` if the entry is missing or expired -- caller should
+    /// Returns `None` if the entry is missing or expired — caller should
     /// fall back to a linearizable Raft read and repopulate the cache.
     ///
-    /// Call `RoomTopology::from(snap)` to convert back to a full domain type
-    /// including reconstructed `Instant` timestamps.
-    ///
-    /// # Serialisation
-    /// JSON-encoded `RoomTopologySnapshot` (interim; TODO: proto decode).
+    /// # Encoding
+    /// JSON-encoded `RoomTopologySnapshot`. Symmetric with `publish_room_topology`.
     pub fn get_room_topology(&self, room_id: &RoomId) -> Option<RoomTopologySnapshot> {
         let key = format!("room/topology/{}", room_id.0);
         let entry = self.get(&key)?;
-        // TODO: replace with proto::RoomTopology::decode(&mut entry.value.as_slice())
         serde_json::from_slice(&entry.value).ok()
     }
 

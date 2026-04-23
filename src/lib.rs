@@ -7,7 +7,6 @@
 //!
 //! - [`types`]       — Core domain types, IDs, enums, error types
 //! - [`config`]      — TOML configuration parsing
-//! - [`metrics`]     — Prometheus metrics and OpenTelemetry tracing
 //! - [`state`]       — Cluster State Store (Raft strong tier + Gossip hot tier)
 //! - [`forwarding`]  — RTP forwarding engine (data plane hot path)
 //! - [`relay`]       — Inter-SFU QUIC relay protocol
@@ -18,7 +17,6 @@
 
 pub mod types;
 pub mod config;
-pub mod metrics;
 pub mod state;
 pub mod forwarding;
 pub mod relay;

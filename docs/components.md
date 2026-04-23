@@ -246,7 +246,7 @@ flowchart LR
 ### Policy Observability
 
 Every policy call is wrapped with:
-- **OpenTelemetry span**: `policy.placement`, `policy.subscription`, etc.
+- **tracing span**: `policy.placement`, `policy.subscription`, etc.
 - **Latency histogram**: per policy type
 - **Error counter**: timeout, panic, fallback rate
 - **Decision audit log**: sampled policy inputs + outputs for replay debugging
@@ -320,7 +320,6 @@ Operator-facing API for cluster management. Exposes over HTTP REST and gRPC.
 | `/cluster/rebalance` | POST | Manually trigger rebalancing evaluation |
 | `/rooms/{id}` | GET | Room topology: participants, track list, relay graph |
 | `/rooms/{id}/participants/{pid}` | DELETE | Force-evict a participant |
-| `/metrics` | GET | Prometheus metrics (per-node, per-room, per-stream) |
 | `/policy/reload` | POST | Signal Policy Executor to hot-reload implementations |
 
 ---
@@ -446,14 +445,13 @@ flowchart TB
     BG["Background Worker Supervisor"]
 
     BG --> HB["💓 Heartbeat Sender\nTrigger: every 1s\nAction: send heartbeat to Node Health Monitor"]
-    BG --> MS["📊 Metrics Collector\nTrigger: every 15s\nAction: aggregate per-node counters · publish to Prometheus /metrics"]
+    BG --> MS["📊 Metrics Collector\nTrigger: every 15s\nAction: aggregate per-node counters · publish to structured logs /metrics"]
     BG --> RB["⚖️ Rebalancing Evaluator\nTrigger: NHM signal or CPU threshold\nAction: call RebalancingPolicy · build migration plan · hand to Room Manager"]
     BG --> GC["🗑 Session GC\nTrigger: every 30s\nAction: remove stale DTLS/SRTP sessions for departed peers"]
     BG --> RL["🔗 Relay Health Checker\nTrigger: every 5s\nAction: ping each active relay connection · evict dead streams"]
     BG --> ST_GC["📋 Subscription Table GC\nTrigger: every 60s\nAction: remove unreferenced old snapshots (refcount = 0)"]
 ```
 
-### Metrics Collector — Key Metrics Published
 
 | Metric | Type | Labels |
 |---|---|---|

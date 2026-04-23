@@ -38,7 +38,7 @@ flowchart TB
         TYPES["types::\n• IDs (RoomId, PeerId, NodeId)\n• Enums (PeerState, NodeHealth)\n• Error types\n• Core domain structs"]
         PROTO["proto::\n• tonic codegen\n• Shared message types"]
         CONFIG["config::\n• TOML parsing\n• All config sections\n• Validation"]
-        METRICS["metrics::\n• Prometheus counters/gauges\n• OpenTelemetry spans\n• Metric registry"]
+        METRICS["metrics::\n• structured logs counters/gauges\n• tracing spans\n• Metric registry"]
     end
 
     BIN_MAIN --> GW & CTRL & FWD & RELAY & ADMIN & STORE & CONFIG
@@ -100,8 +100,8 @@ sfu-cluster/
 │   │
 │   ├── metrics/                            # Observability
 │   │   ├── mod.rs
-│   │   ├── prometheus.rs                   # Counter/Gauge/Histogram definitions
-│   │   └── tracing.rs                      # OpenTelemetry setup
+│   │   ├── tracing.rs                   # Counter/Gauge/Histogram definitions
+│   │   └── tracing.rs                      # tracing setup
 │   │
 │   ├── state/                              # Cluster State Store (Raft + Gossip)
 │   │   ├── mod.rs                          # ClusterStateStore trait
@@ -226,7 +226,7 @@ arc-swap = "1"
 # CLI
 clap = { version = "4", features = ["derive"] }
 # Observability
-prometheus = "0.13"
+tracing = "0.13"
 tracing = "0.1"
 tracing-opentelemetry = "0.25"
 # Crypto
@@ -282,13 +282,10 @@ tonic-build = "0.12"
 
 ---
 
-#### `metrics`
 
 | Does | Does NOT |
 |------|----------|
-| Define all Prometheus metrics (gauges, counters, histograms) | Collect metrics — each module increments its own counters |
-| Provide OpenTelemetry tracing setup | Own the HTTP `/metrics` endpoint (that's `admin`) |
-| Expose a global `MetricsRegistry` | Depend on any business logic module |
+| Provide tracing tracing setup | Own the HTTP `/metrics` endpoint (that's `admin`) |
 
 ---
 
@@ -335,7 +332,6 @@ tonic-build = "0.12"
 | **room_manager:** room lifecycle, placement validation, topology tracking, cascade graph, migration coordination | Implement placement/subscription algorithms (policy does that) |
 | **subscription_engine:** compute plans, diff, push to SFU nodes, manage relay demand matrix, plan versioning | Forward RTP packets |
 | **health:** heartbeat tracking, SWIM integration, failure declaration, rebalancing trigger | Own QUIC relay connections |
-| **workers:** heartbeat sender, session GC, relay audit, metrics collector | Own the gossip or Raft protocol implementations |
 | Trigger SE recomputes from Raft commit events | Serve client-facing signaling (gateway does that) |
 
 ---
@@ -358,7 +354,6 @@ tonic-build = "0.12"
 | Does | Does NOT |
 |------|----------|
 | HTTP REST + gRPC admin endpoints | Make autonomous decisions |
-| Expose `/metrics` (Prometheus) | Own cluster state |
 | Drain, rebalance, capacity override operations | Implement drain/rebalance logic (delegates to `control`) |
 
 ---
@@ -1392,7 +1387,7 @@ impl PolicyClient {
     pub async fn evaluate_placement(&self, context: &PolicyContext, peer: &PeerInfo)
         -> SfuResult<PlacementDecision> {
         // TODO: gRPC call with deadline → timeout → fallback
-        // TODO: OpenTelemetry span: policy.placement
+        // TODO: tracing span: policy.placement
         // TODO: Metrics: sfu_policy_call_duration_ms
         todo!()
     }
@@ -1654,7 +1649,6 @@ admin      → types, proto, control, state
 |----------|---------|-------|
 | **E1** (Data Plane) | `forwarding/`, `relay/` | Phase 0 → 2 |
 | **E2** (Control Plane) | `control/room_manager/`, `control/subscription_engine/`, `control/health/` | Phase 1 → 3 |
-| **E3** (State & Infra) | `state/`, `config/`, `metrics/` | Phase 0 → 1 |
 | **E4** (Gateway & API) | `gateway/`, `admin/`, `proto/` | Phase 0 → 1 |
 | **E5** (Policy) | `policy/`, `bin/policy_executor.rs` | Phase 1 → 4 |
 

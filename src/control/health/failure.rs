@@ -13,7 +13,6 @@
 //!    of the declaration.
 //!
 //! ## Metrics
-//! - `sfu_node_failures_total` counter (TODO: wire to metrics crate)
 //! - `sfu_ice_restart_ms` histogram — latency from declaration to last signal
 //!
 //! See `docs/control-plane/room-manager.md § Failure Recovery`.
@@ -138,8 +137,6 @@ impl FailureDeclarationWorker {
             "NHM: failure declaration and recovery handoff complete"
         );
 
-        // TODO: metrics::SFU_NODE_FAILURES_TOTAL.inc();
-        // TODO: metrics::SFU_ICE_RESTART_MS.observe(elapsed.as_millis() as f64);
 
         if elapsed.as_secs() > 3 {
             tracing::warn!(

@@ -121,6 +121,5 @@ pub struct RateLimitConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ObservabilityConfig {
-    pub metrics_addr: String,
-    pub log_level:    String,
+    pub log_level: String,
 }

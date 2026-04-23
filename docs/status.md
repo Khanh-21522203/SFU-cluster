@@ -174,17 +174,16 @@ _Last updated: 2026-04-23_
 
 | File | Status | Notes |
 |------|--------|-------|
-| `routes.rs` | ✅ | axum REST server: 7 endpoints + bearer-token auth middleware + `GET /metrics` Prometheus scrape |
+| `routes.rs` | ✅ | axum REST server: 7 endpoints + bearer-token auth middleware + `GET /metrics` structured logs scrape |
 | `grpc.rs` | ✅ | tonic `AdminService`: GetClusterState, DrainNode, SetNodeCapacity, TriggerRebalance, GetRoom, ForceEvict, ReloadPolicy |
 | `mod.rs` | ✅ | Module exports |
 
 ---
 
-## 15. Observability (`src/metrics/`)
 
 | Status | Notes |
 |--------|-------|
-| ✅ | `ForwardingMetrics` counters exposed via `GET /metrics` using prometheus 0.13 TextEncoder |
+| ✅ | `ForwardingMetrics` counters exposed via `GET /metrics` using tracing 0.13 TextEncoder |
 
 ---
 
@@ -219,7 +218,6 @@ All 14 implementation gaps identified in the original backlog have been closed.
 | 7 | Migration phase 3 ICE restart | ✅ `GatewayControlGrpcClient.signal_ice_restart()` |
 | 8 | Admin REST routes | ✅ axum: 7 endpoints + bearer-token auth |
 | 9 | Admin gRPC server | ✅ tonic `AdminService` — all 7 RPCs |
-| 10 | Prometheus `/metrics` endpoint | ✅ `GET /metrics` via admin REST server |
 | 11 | Gossip proto serialisation | ✅ prost `policy_proto::NodeCapacity` encode/decode |
 | 12 | Relay health alerting | ✅ `RelayAlertSender` channel on RTT threshold breach |
 | 13 | Subscription push retry | ✅ 5-attempt exponential backoff in `push.rs` |

@@ -90,51 +90,40 @@ impl RelayEgressSender for NoopRelaySender {
 }
 
 // ---------------------------------------------------------------------------
-// Prometheus metrics
+// Forwarding counters
 // ---------------------------------------------------------------------------
 
-/// Forwarding counters exposed via `/metrics`.
+/// Lock-free counter backed by an `AtomicU64`.
 ///
-/// Create with `ForwardingMetrics::default()` in tests (unregistered counters
-/// that function normally but don't appear in the scrape endpoint).
-/// In production, use `ForwardingMetrics::register(&prometheus::default_registry())`.
+/// Compatible call-site API with the previous `prometheus::IntCounter`:
+/// `.get()`, `.inc()`, `.inc_by(n)`.
+#[derive(Clone, Debug, Default)]
+pub struct Counter(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Counter {
+    /// Read the current value.
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Increment by 1.
+    pub fn inc(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Increment by `n`.
+    pub fn inc_by(&self, n: u64) {
+        self.0.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Forwarding counters for the RTP router.
+///
+/// Create with `ForwardingMetrics::default()`. All fields are lock-free and
+/// cheaply cloneable — the clone shares the same underlying atomics.
+#[derive(Clone, Debug, Default)]
 pub struct ForwardingMetrics {
-    pub packets_forwarded:  prometheus::IntCounter,
-    pub packets_dropped:    prometheus::IntCounter,
-    pub nack_retransmitted: prometheus::IntCounter,
-}
-
-impl Default for ForwardingMetrics {
-    fn default() -> Self {
-        Self {
-            packets_forwarded: prometheus::IntCounter::new(
-                "sfu_packets_forwarded_total",
-                "Total RTP packets forwarded to subscribers",
-            ).expect("static metric name"),
-            packets_dropped: prometheus::IntCounter::new(
-                "sfu_packets_dropped_total",
-                "Total RTP packets dropped (soft-paused or layer-gated)",
-            ).expect("static metric name"),
-            nack_retransmitted: prometheus::IntCounter::new(
-                "sfu_nack_retransmitted_total",
-                "Total packets retransmitted in response to subscriber NACKs",
-            ).expect("static metric name"),
-        }
-    }
-}
-
-impl ForwardingMetrics {
-    /// Create and register counters with the given Prometheus registry.
-    ///
-    /// Call this once at startup (e.g. in `main.rs` with
-    /// `prometheus::default_registry()`).
-    pub fn register(registry: &prometheus::Registry) -> prometheus::Result<Self> {
-        let m = Self::default();
-        registry.register(Box::new(m.packets_forwarded.clone()))?;
-        registry.register(Box::new(m.packets_dropped.clone()))?;
-        registry.register(Box::new(m.nack_retransmitted.clone()))?;
-        Ok(m)
-    }
+    pub packets_forwarded:  Counter,
+    pub packets_dropped:    Counter,
+    pub nack_retransmitted: Counter,
 }
 
 // ---------------------------------------------------------------------------

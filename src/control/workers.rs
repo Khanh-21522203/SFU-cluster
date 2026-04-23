@@ -220,7 +220,6 @@ fn spawn_relay_audit(relay_manager: Arc<dyn RelayManagerApi>) -> JoinHandle<()> 
                                 "relay_audit: stream failure event"
                             );
                             failed_events += 1;
-                            // TODO: metrics::SFU_RELAY_STREAM_FAILURES_TOTAL.inc();
                         }
                         Ok(RelayStreamEvent::StreamClosed { target_node, ssrc }) => {
                             tracing::debug!(
@@ -235,7 +234,6 @@ fn spawn_relay_audit(relay_manager: Arc<dyn RelayManagerApi>) -> JoinHandle<()> 
                                 %target_node,
                                 "relay_audit: QUIC connection lost"
                             );
-                            // TODO: metrics::SFU_RELAY_CONNECTION_LOSS_TOTAL.inc();
                         }
                         Ok(RelayStreamEvent::ConnectionRestored { target_node }) => {
                             tracing::info!(
@@ -292,7 +290,6 @@ fn spawn_gossip_gc(gossip_cache: Arc<GossipCache>) -> JoinHandle<()> {
             let removed = gossip_cache.gc_expired();
             if removed > 0 {
                 tracing::debug!(removed, "gossip_gc: expired entries removed");
-                // TODO: metrics::SFU_GOSSIP_EXPIRED_TOTAL.add(removed as i64);
             }
         }
     })

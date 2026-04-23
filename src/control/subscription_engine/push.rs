@@ -194,5 +194,4 @@ async fn try_push<C: SfuNodeClient>(
 }
 
 fn record_push_latency(_elapsed: Duration) {
-    // TODO: metrics::SFU_SUBSCRIPTION_PUSH_MS.observe(elapsed.as_millis() as f64);
 }

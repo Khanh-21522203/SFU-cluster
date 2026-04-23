@@ -80,7 +80,6 @@ C4Context
 | Media (ICE/DTLS/SRTP) | UDP | Inbound + Outbound | RTP streams between clients and SFU nodes |
 | Signaling | WebSocket / gRPC stream | Inbound | SDP offer/answer, ICE candidates, join/leave events |
 | Admin API | HTTP REST / gRPC | Inbound | Cluster management: node drain, rebalancing, stats |
-| Metrics | Prometheus text | Outbound | Internal observability — per-node, per-room, per-stream |
 | Policy Plugin | gRPC (in-process or over loopback) | Inbound to executor | Placement, subscription, relay path decisions |
 
 ---
@@ -532,7 +531,7 @@ All configuration is provided via a TOML file. Key sections:
 - [ ] Policy Executor process isolation: separate binary, gRPC over loopback
 - [ ] Timeout enforcement: 50 ms hard deadline, fallback to `last_good` or `builtin_default`
 - [ ] Panic recovery: catch panics in policy gRPC server, return error to control plane
-- [ ] Per-call tracing: OpenTelemetry spans for every policy invocation
+- [ ] Per-call tracing: tracing spans for every policy invocation
 - [ ] Hot-reload: Policy Executor restart without control plane restart
 
 ### Phase 5 — Scale and Optimization
@@ -564,7 +563,6 @@ All configuration is provided via a TOML file. Key sections:
 - **End-to-end encryption (E2EE)** — pass-through of client-encrypted payloads (insertable streams model)
 - **Adaptive simulcast** — machine-learning layer selection hints based on historical subscriber bandwidth patterns
 - **SFU-to-SFU federation** — relay between independent cluster deployments for global CDN-style distribution
-- **Prometheus + Grafana dashboard** — pre-built operational dashboard for SFU metrics
 - **Admin CLI** — `sfuctl` command for cluster inspection and management
 
 ---
