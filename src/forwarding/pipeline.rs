@@ -7,8 +7,8 @@
 //!   │
 //!   ▼
 //! classify_packet()   ← RFC 5764 demux
-//!   ├─ STUN  → TODO(dtls): forward to ICE agent
-//!   ├─ DTLS  → TODO(dtls): forward to DTLS state machine
+//!   ├─ STUN  → `PeerTransportManager::handle_stun_any()` — routes by ICE ufrag
+//!   ├─ DTLS  → `PeerTransportManager::handle_dtls()` — feeds DTLS state machine
 //!   ├─ RTCP  → parse_rtcp_nack → router.handle_nack()
 //!   └─ RTP   → SRTP decrypt → parse header → jitter buffer → router
 //! ```
@@ -542,7 +542,10 @@ impl ForwardingPipeline {
             return;
         }
 
-        // TODO(dtls): Handle subscriber SR/RR, REMB, BYE.
+    // TODO(p2): Handle subscriber SR/RR (reception reports), REMB, and BYE.
+    // SR/RR → update per-subscriber loss stats for SVC layer adaptation.
+    // REMB  → feed into congestion controller (future TWCC implementation).
+    // BYE   → trigger teardown of subscriber SSRC entry.
         tracing::trace!(len = data.len(), "Unhandled RTCP packet type");
     }
 

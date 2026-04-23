@@ -326,14 +326,15 @@ impl MigrationCoordinator {
         };
 
         if let Some(gw) = self.get_gateway() {
-            // ICE credentials are derived by the target SFU node via InitIce.
-            // Phase 1 should have stored them; here we use empty strings as
-            // placeholders — a real implementation fetches them from the Raft
-            // response returned in phase1_prepare.
+            // TODO(p2): pass real ICE credentials from Phase 1 InitIce response.
+            // Phase 1 (`phase1_prepare`) calls `InitIce` on the target node and
+            // gets back `(answer_sdp, ice_candidates)`.  Store them in the
+            // `MigrationPlan` struct, then read `plan.target_ufrag` and
+            // `plan.target_pwd` here instead of empty strings.
             if let Err(e) = gw.signal_ice_restart(
                 peer_id,
                 &target_node.0,
-                "", // ufrag — populated from Phase 1 SFU response in full impl
+                "", // ufrag — from Phase 1 InitIce response (see TODO above)
                 "", // pwd
                 vec![],
             ).await {

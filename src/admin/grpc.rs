@@ -92,7 +92,10 @@ impl AdminService for AdminServiceImpl {
 
         Ok(Response::new(ClusterStateResponse {
             nodes,
-            room_ids:            vec![], // TODO: expose via Raft state machine query
+            room_ids: vec![], // TODO(p2): query Raft state machine for all rooms.
+                              // Add a new `RaftQuery::ListRooms` variant to
+                              // `RaftStateMachine::query()` that iterates the
+                              // `placements` sled tree and returns all RoomIds.
             relay_graph:         vec![],
             snapshot_at_unix_ms: now_ms,
         }))
@@ -133,7 +136,10 @@ impl AdminService for AdminServiceImpl {
             reserved_cpu_frac    = req.reserved_cpu_fraction,
             "Admin gRPC: SetNodeCapacity"
         );
-        // TODO: publish capacity override to Raft (requires new RaftCommand variant).
+        // TODO(p2): persist capacity override to Raft.
+        // Requires a new `RaftCommand::SetNodeCapacity { node_id, capacity }` variant
+        // so the override survives leader failover.  Until then the value is
+        // in-memory only and resets on restart.
         // For now, acknowledge and log. The placement engine will pick this up
         // once the override store is implemented.
         Ok(Response::new(Self::ack_ok()))
@@ -285,7 +291,13 @@ impl AdminService for AdminServiceImpl {
         } else {
             tracing::info!(new_endpoint = %endpoint, "Admin gRPC: ReloadPolicy (new endpoint)");
         }
-        // TODO: send SIGHUP to policy_executor process or reconnect PolicyClient
+        // TODO(p2): signal the policy_executor to reload.
+        // Two sub-cases:
+        //   (a) Same endpoint: send SIGHUP to the policy_executor OS process
+        //       (requires storing the PID or using a Unix signal channel).
+        //   (b) New endpoint: reconnect `PolicyClient` by calling
+        //       `PolicyClient::reconnect(new_endpoint)` and updating
+        //       the Arc<PolicyClient> in SubscriptionEngine + RoomManager.
         // channel. Tracked as a future enhancement once process supervision is in place.
         Ok(Response::new(Self::ack_ok()))
     }

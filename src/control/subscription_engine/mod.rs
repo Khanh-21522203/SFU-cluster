@@ -499,8 +499,11 @@ impl SubscriptionEngineApi for SubscriptionEngine {
     /// Modifies only the `LayerConfig` for the given (subscriber, track) pair
     /// in the plan cache. The next full recompute will pick up the new layer.
     ///
-    /// TODO: When gRPC is wired, also call `update_layer_config` on the SFU
-    /// node directly for immediate effect without waiting for a full recompute.
+    /// TODO(p2): push `update_layer_config` to SFU node immediately.
+    /// Currently the layer hint is stored in the plan cache and applied on the
+    /// next full recompute.  For sub-second latency without a full recompute,
+    /// call `sfu_pool.get_or_connect(node_id).await?.update_layer_config(...)` here
+    /// after the plan cache write succeeds.
     async fn update_layer_hint(
         &self,
         node_id:       &NodeId,

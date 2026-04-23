@@ -170,19 +170,27 @@ async fn main() -> anyhow::Result<()> {
             pipeline.set_transport_manager_arc(Arc::clone(&transport_arc));
 
             // ── TransportEvent loop ───────────────────────────────────────
-            // PeerAddrResolved → bind_peer_addr; DtlsEstablished → register_session
+            // Handles three event types:
+            //   PeerAddrResolved → bind_peer_addr (DTLS routing) +
+            //                      update_peer_addr (enables UDP egress to subscriber)
+            //   DtlsEstablished  → register_session (enables SRTP decrypt/encrypt)
+            //   TransportFailed  → logged; session cleanup left to gRPC teardown
             {
                 let transport_arc2 = Arc::clone(&transport_arc);
                 let srtp_pool2     = Arc::clone(&srtp_pool);
+                let table_handle2  = Arc::clone(&table_handle);
                 tokio::spawn(async move {
                     let mut rx = event_rx;
                     while let Some(ev) = rx.recv().await {
                         use sfu_cluster::transport::TransportEvent;
                         match ev {
                             TransportEvent::PeerAddrResolved { transport_key, peer_addr } => {
+                                // Update transport routing map (DTLS/RTP demux).
                                 transport_arc2.lock().await.bind_peer_addr(transport_key, peer_addr);
+                                // Update subscription table so the router can send RTP.
+                                table_handle2.update_peer_addr(transport_key, peer_addr);
                                 tracing::info!(transport_key = transport_key.0, %peer_addr,
-                                    "node: ICE resolved");
+                                    "node: ICE resolved — UDP egress enabled");
                             }
                             TransportEvent::DtlsEstablished { transport_key, key_material } => {
                                 srtp_pool2.register_session(transport_key, &key_material);

@@ -36,8 +36,9 @@ pub struct EgressEntry {
     /// `None` for remote subscribers (use `relay_node` instead) or before ICE
     /// completes.
     ///
-    /// # TODO(dtls)
-    /// Set by the ICE/DTLS task once the transport is established.
+    /// Set by `SubscriptionTableHandle::update_peer_addr()` when the node-role
+    /// `TransportEvent::PeerAddrResolved` fires.  Until then the router silently
+    /// skips UDP egress for this entry (safe default \u2014 the peer has no active session).
     pub peer_addr:        Option<SocketAddr>,
     /// Node ID of the remote SFU if this subscriber is on a different node.
     ///

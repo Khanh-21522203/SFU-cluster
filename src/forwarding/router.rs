@@ -34,8 +34,9 @@ use crate::types::{NodeId, TransportKey};
 /// The production implementation wraps `tokio::net::UdpSocket::try_send_to`
 /// (non-blocking, fires-and-forgets if the send buffer is momentarily full).
 ///
-/// # TODO(dtls)
-/// `TokioUdpSender` will be wired once the ICE/UDP layer is implemented.
+/// `EgressEntry.peer_addr` is populated by `SubscriptionTableHandle::update_peer_addr()`
+/// when the `TransportEvent::PeerAddrResolved` fires after ICE connectivity resolves.
+/// Until then, sends are silently skipped (packet dropped at the send site).
 pub trait UdpSender: Send + Sync + 'static {
     fn send(&self, addr: SocketAddr, data: &[u8]);
 }
@@ -355,7 +356,9 @@ impl RtpRouter {
                     if let Some(addr) = entry.peer_addr {
                         self.udp_sender.send(addr, &wire_packet);
                     }
-                    // TODO(dtls): peer_addr is None until ICE/DTLS is wired.
+                    // peer_addr is None until PeerAddrResolved fires and
+                    // SubscriptionTableHandle::update_peer_addr() is called.
+                    // In that window, packets are silently dropped (safe default).
                 }
             }
 
@@ -392,7 +395,8 @@ impl RtpRouter {
         };
 
         let Some(peer_addr) = entry.peer_addr else {
-            // TODO(dtls): peer_addr is None until ICE/DTLS is wired.
+            // peer_addr is populated on PeerAddrResolved; until then NACK
+            // retransmission is skipped (safe — the subscriber has no active session yet).
             return;
         };
 

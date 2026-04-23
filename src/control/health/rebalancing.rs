@@ -218,8 +218,11 @@ impl RebalancingEvaluator {
         capacity:     &NodeCapacity,
         room_manager: &dyn RoomManagerApi,
     ) {
-        // TODO: fetch link capacity from NodeRegistration or config.
-        // For now we use a hard-coded 10 Gbps link capacity.
+        // TODO(p2): fetch link capacity from NodeRegistration.
+        // Add `link_capacity_gbps: f32` to `NodeRegistration` (Raft state),
+        // populated from the node's config at startup.  Read it here via
+        // `state_store.get_node_registration(node_id).await`.
+        // Until then, hard-coded 10 Gbps safely under-triggers rebalancing.
         const LINK_CAPACITY_GBPS: f32 = 10.0;
 
         let utilisation = capacity.egress_bandwidth_gbps / LINK_CAPACITY_GBPS;

@@ -156,7 +156,10 @@ impl SrtpSessionPool {
         rtp_payload:   &[u8],
     ) -> Bytes {
         let Some(session) = self.sessions.get(&transport_key) else {
-            // TODO(dtls): pass-through until register_session is called by DTLS task.
+            // No SRTP session yet — pass payload through unencrypted.
+            // Session is registered on TransportEvent::DtlsEstablished via
+            // SrtpSessionPool::register_session().  Safe default: pre-DTLS
+            // packets are sent unprotected (browsers ignore pre-handshake media).
             return Bytes::copy_from_slice(rtp_payload);
         };
 
@@ -198,7 +201,10 @@ impl SrtpSessionPool {
         srtp_payload:  &[u8],
     ) -> Bytes {
         let Some(session) = self.sessions.get(&transport_key) else {
-            // TODO(dtls): pass-through until register_session is called by DTLS task.
+            // No SRTP session yet — pass SRTP payload through as-is.
+            // Session is registered on TransportEvent::DtlsEstablished.
+            // Pre-session packets originate before ICE/DTLS completes and are
+            // silently accepted (the browser will discard them anyway).
             return Bytes::copy_from_slice(srtp_payload);
         };
 
@@ -234,9 +240,9 @@ impl SrtpSessionPool {
     /// `key_material` must be exactly `KEY_MATERIAL_BYTES` (56) bytes.
     /// Any other length is silently rejected.
     ///
-    /// # TODO(dtls)
-    /// This method has the correct interface but will only be called after
-    /// the DTLS state machine is implemented.
+    /// Called by the node-role `TransportEvent` loop when
+    /// `TransportEvent::DtlsEstablished` fires after the DTLS handshake
+    /// completes.  The DTLS state machine is implemented in `transport/peer.rs`.
     pub fn register_session(&self, transport_key: TransportKey, key_material: &[u8]) {
         if key_material.len() != KEY_MATERIAL_BYTES {
             tracing::warn!(

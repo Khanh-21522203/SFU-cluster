@@ -106,9 +106,14 @@ impl RoomGcWorker {
 /// and mark them as GC candidates conservatively after 30 min of noting they
 /// are empty across successive GC rounds.
 ///
-/// TODO: Track `last_active_at` in `RoomPlacement` and compare against TTL.
+/// TODO(p2): add `last_active_at: SystemTime` to `RoomPlacement` (Raft state).
+/// Implementation path:
+///   1. Add `last_active_at` field to `RoomPlacement` in `types/domain.rs`.
+///   2. Update `RaftStateMachine::apply_entry` for `UpdateParticipant` to
+///      refresh `last_active_at = SystemTime::now()`.
+///   3. Here: call `state_store.get_all_placements().await` and filter by
+///      `last_active_at < now - IDLE_TTL`.
 fn collect_idle_rooms(_snapshot: &crate::types::ClusterSnapshot) -> Vec<RoomId> {
-    // Placeholder: actual implementation will query the Raft state machine for
-    // rooms with `participants.is_empty()` and `last_activity < now - IDLE_TTL`.
+    // Returns empty until p2 is implemented — GC is effectively disabled.
     Vec::new()
 }

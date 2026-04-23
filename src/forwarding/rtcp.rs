@@ -258,9 +258,10 @@ impl RtcpEngine {
     ///
     /// Runs until the receiver end of `tx` is dropped (channel closed).
     ///
-    /// # TODO(dtls)
-    /// The pipeline must wire `tx` to the publisher's outbound UDP socket once
-    /// the ICE/DTLS address is known.
+    /// TODO(p2): Wire `tx` sender to the publisher's outbound path in
+    /// `ForwardingPipeline`.  The subscriber's `peer_addr` is now available
+    /// from the subscription table after `PeerAddrResolved`; re-use the same
+    /// `UdpSender` that the router uses for egress.
     pub async fn run_feedback_task(
         &self,
         tx: mpsc::Sender<(u32, Vec<u8>)>,
