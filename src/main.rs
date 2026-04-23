@@ -54,6 +54,14 @@ struct Cli {
     /// Admin gRPC server bind address
     #[arg(long, default_value = "0.0.0.0:8081")]
     admin_grpc_addr: String,
+
+    /// Node role: UDP media address (bind + advertise)
+    #[arg(long, default_value = "0.0.0.0:5000")]
+    node_udp_addr: String,
+
+    /// Node role: gRPC control endpoint
+    #[arg(long, default_value = "0.0.0.0:5052")]
+    node_grpc_addr: String,
 }
 
 #[tokio::main]
@@ -114,11 +122,157 @@ async fn main() -> anyhow::Result<()> {
         // ── Node role ────────────────────────────────────────────────────────
         "node" => {
             tracing::info!("Starting SFU Node");
-            // TODO(node-role): Initialize forwarding engine + relay + heartbeat + gRPC.
-            // The node role is implemented via the SfuNodeControl gRPC service
-            // (src/rpc/sfu_node_server.rs) and the forwarding pipeline
-            // (src/forwarding/pipeline.rs). Full node bootstrap is the next phase.
-            tokio::signal::ctrl_c().await?;
+
+            // ── Local address ─────────────────────────────────────────────
+            let local_addr: SocketAddr = cli.node_udp_addr.parse()
+                .map_err(|e| anyhow::anyhow!("Invalid --node-udp-addr '{}': {}", cli.node_udp_addr, e))?;
+
+            // ── UDP Socket ────────────────────────────────────────────────
+            let udp_socket = Arc::new(
+                tokio::net::UdpSocket::bind(local_addr).await
+                    .map_err(|e| anyhow::anyhow!("UDP bind {}: {}", local_addr, e))?
+            );
+            tracing::info!(%local_addr, "UDP socket bound");
+
+            // ── DTLS Certificate (shared across all peer sessions) ────────
+            let dtls_cert = Arc::new(
+                dtls::crypto::Certificate::generate_self_signed(
+                    vec!["sfu-node.internal".to_string()]
+                ).map_err(|e| anyhow::anyhow!("DTLS cert gen: {}", e))?
+            );
+            tracing::info!("DTLS certificate generated");
+
+            // ── Forwarding data-plane components ──────────────────────────
+            let table_handle = Arc::new(
+                sfu_cluster::forwarding::subscription_table::SubscriptionTableHandle::default()
+            );
+            let srtp_pool = Arc::new(
+                sfu_cluster::forwarding::srtp::SrtpSessionPool::new(256)
+            );
+
+            // UdpSender backed by the real socket.
+            let udp_sender: Arc<dyn sfu_cluster::forwarding::router::UdpSender> =
+                Arc::new(node::SocketUdpSender(Arc::clone(&udp_socket)));
+
+            // ── PeerTransportManager ──────────────────────────────────────
+            let (transport_mgr, event_rx) =
+                sfu_cluster::transport::PeerTransportManager::new(local_addr, 256);
+            let transport_arc = Arc::new(tokio::sync::Mutex::new(transport_mgr));
+
+            // ── ForwardingPipeline ────────────────────────────────────────
+            let mut pipeline = sfu_cluster::forwarding::pipeline::ForwardingPipeline::with_config(
+                Arc::clone(&table_handle),
+                0,
+                Arc::clone(&udp_sender),
+                sfu_cluster::forwarding::router::ForwardingMetrics::default(),
+                sfu_cluster::forwarding::pipeline::ExtmapConfig::default(),
+            );
+            pipeline.set_transport_manager_arc(Arc::clone(&transport_arc));
+
+            // ── TransportEvent loop ───────────────────────────────────────
+            // PeerAddrResolved → bind_peer_addr; DtlsEstablished → register_session
+            {
+                let transport_arc2 = Arc::clone(&transport_arc);
+                let srtp_pool2     = Arc::clone(&srtp_pool);
+                tokio::spawn(async move {
+                    let mut rx = event_rx;
+                    while let Some(ev) = rx.recv().await {
+                        use sfu_cluster::transport::TransportEvent;
+                        match ev {
+                            TransportEvent::PeerAddrResolved { transport_key, peer_addr } => {
+                                transport_arc2.lock().await.bind_peer_addr(transport_key, peer_addr);
+                                tracing::info!(transport_key = transport_key.0, %peer_addr,
+                                    "node: ICE resolved");
+                            }
+                            TransportEvent::DtlsEstablished { transport_key, key_material } => {
+                                srtp_pool2.register_session(transport_key, &key_material);
+                                tracing::info!(transport_key = transport_key.0,
+                                    "node: SRTP session registered");
+                            }
+                            TransportEvent::TransportFailed { transport_key, reason } => {
+                                tracing::warn!(transport_key = transport_key.0, %reason,
+                                    "node: transport failed");
+                            }
+                        }
+                    }
+                });
+            }
+
+            // ── gRPC SfuNodeControlServer ─────────────────────────────────
+            let grpc_addr: SocketAddr = cli.node_grpc_addr.parse()
+                .map_err(|e| anyhow::anyhow!("Invalid --node-grpc-addr '{}': {}", cli.node_grpc_addr, e))?;
+
+            let mut grpc_server = sfu_cluster::rpc::sfu_node_server::SfuNodeControlServer::new(
+                Arc::clone(&table_handle),
+                local_addr,
+                Arc::clone(&dtls_cert),
+            );
+            grpc_server.set_transport_manager(Arc::clone(&transport_arc));
+
+            // ── UDP receive loop ──────────────────────────────────────────
+            // Demux inbound packets: STUN → ufrag routing; DTLS/RTP → addr routing.
+            {
+                let socket2: Arc<tokio::net::UdpSocket> = Arc::clone(&udp_socket);
+                let transport_arc3 = Arc::clone(&transport_arc);
+                let udp_sender2    = Arc::clone(&udp_sender);
+                let pipeline_arc   = Arc::new(pipeline);
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65535];
+                    loop {
+                        let (n, src) = match socket2.recv_from(&mut buf).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::error!("UDP recv error: {}", e);
+                                break;
+                            }
+                        };
+                        let data: bytes::Bytes = bytes::Bytes::copy_from_slice(&buf[..n]);
+
+                        use sfu_cluster::forwarding::pipeline::classify_packet;
+                        use sfu_cluster::forwarding::pipeline::PacketKind;
+
+                        match classify_packet(&data) {
+                            PacketKind::Stun => {
+                                // Route by ufrag embedded in USERNAME attribute.
+                                transport_arc3.lock().await
+                                    .handle_stun_any(&data, src, Arc::clone(&udp_sender2));
+                            }
+                            PacketKind::Dtls => {
+                                // Route by source address (populated on PeerAddrResolved).
+                                let key = transport_arc3.lock().await.key_for_addr(src);
+                                if let Some(key) = key {
+                                    transport_arc3.lock().await.handle_dtls(key, &data);
+                                } else {
+                                    tracing::trace!(%src, "DTLS from unknown peer — discarding");
+                                }
+                            }
+                            PacketKind::Rtp | PacketKind::Rtcp => {
+                                // Route by source address.
+                                let key = transport_arc3.lock().await.key_for_addr(src);
+                                if let Some(key) = key {
+                                    pipeline_arc.process_rtp_rtcp(key, data);
+                                } else {
+                                    tracing::trace!(%src, "RTP/RTCP from unknown peer — discarding");
+                                }
+                            }
+                            PacketKind::Unknown => {
+                                tracing::trace!(%src, "Unknown packet type — discarding");
+                            }
+                        }
+                    }
+                });
+            }
+
+            // ── Serve gRPC ────────────────────────────────────────────────
+            tracing::info!(%grpc_addr, "SFU Node gRPC server starting");
+            tonic::transport::Server::builder()
+                .add_service(
+                    sfu_cluster::rpc::sfu_node_proto::sfu_node_control_server::SfuNodeControlServer::new(grpc_server)
+                )
+                .serve(grpc_addr)
+                .await
+                .map_err(|e| anyhow::anyhow!("Node gRPC server error: {}", e))?;
         }
 
         // ── Control role ─────────────────────────────────────────────────────
@@ -411,5 +565,32 @@ impl RelayManagerApi for StubRelayManager {
 
     fn subscribe_stream_events(&self) -> broadcast::Receiver<RelayStreamEvent> {
         self.event_tx.subscribe()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// node — helper types for the SFU Node role
+// ---------------------------------------------------------------------------
+
+mod node {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    /// A [`UdpSender`] backed by a real `tokio::net::UdpSocket`.
+    ///
+    /// Used by the node role to send STUN responses and RTCP feedback over the
+    /// shared UDP socket without holding the socket exclusively.
+    pub struct SocketUdpSender(pub Arc<tokio::net::UdpSocket>);
+
+    impl sfu_cluster::forwarding::router::UdpSender for SocketUdpSender {
+        fn send(&self, addr: SocketAddr, data: &[u8]) {
+            let socket = Arc::clone(&self.0);
+            let bytes  = bytes::Bytes::copy_from_slice(data);
+            tokio::spawn(async move {
+                if let Err(e) = socket.send_to(&bytes, addr).await {
+                    tracing::warn!(%addr, "node: UDP send error: {}", e);
+                }
+            });
+        }
     }
 }

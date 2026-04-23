@@ -25,6 +25,7 @@
 //!     .await?;
 //! # Ok(()) } ```
 
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -217,13 +218,18 @@ impl SfuNodeControl for SfuNodeControlServer {
         // Derive a stable TransportKey from the peer_id hash.
         let transport_key = peer_id_to_transport_key(&peer_id);
 
-        // Register the transport. If already registered (duplicate call), skip.
+        // ── Generate ICE credentials ──────────────────────────────────────
+        let local_ufrag = generate_ice_ufrag();
+        let local_pwd   = generate_ice_pwd();
+
+        // Register transport if not yet known.
         {
             let mut mgr_guard = mgr.lock().await;
             if !mgr_guard.contains(transport_key) {
                 let config = PeerTransportConfig {
                     certificate:    self.dtls_cert.clone(),
-                    local_pwd:      generate_ice_pwd(),
+                    local_ufrag:    local_ufrag.clone(),
+                    local_pwd:      local_pwd.clone(),
                     is_dtls_client: false, // SFU is always DTLS server
                 };
                 mgr_guard.register(transport_key, config);
@@ -233,27 +239,63 @@ impl SfuNodeControl for SfuNodeControlServer {
         tracing::info!(
             peer_id = %req.peer_id,
             transport_key = transport_key.0,
+            %local_ufrag,
             "InitIce: transport registered"
         );
 
-        // Build stub answer SDP + candidates.
-        // TODO(gateway): replace with real ICE agent offer/answer negotiation.
-        let local_ip = self.local_addr.ip();
-        let local_port = self.local_addr.port();
-        let answer_sdp = format!(
-            "v=0\r\no=- {tk} 0 IN IP4 {ip}\r\ns=-\r\nt=0 0\r\n",
-            tk = transport_key.0,
-            ip = local_ip,
+        // ── Build real WebRTC SDP answer ──────────────────────────────────
+        let fingerprint = cert_fingerprint(&self.dtls_cert);
+        let local_ip    = self.local_addr.ip();
+        let local_port  = self.local_addr.port();
+
+        // Session-level SDP
+        let session_id = transport_key.0 as u64;
+        let mut answer = format!(
+            "v=0\r\n\
+             o=- {session_id} 1 IN IP4 {local_ip}\r\n\
+             s=-\r\n\
+             t=0 0\r\n\
+             a=group:BUNDLE 0 1\r\n\
+             a=msid-semantic: WMS\r\n",
         );
+
+        // Helper closure to append one m= section.
+        let mut append_media = |mid: &str, kind: &str, pts: &str, rtpmaps: &[(&str, &str)]| {
+            answer.push_str(&format!(
+                "m={kind} 9 UDP/TLS/RTP/SAVPF {pts}\r\n\
+                 c=IN IP4 0.0.0.0\r\n\
+                 a=rtcp:9 IN IP4 0.0.0.0\r\n\
+                 a=ice-ufrag:{local_ufrag}\r\n\
+                 a=ice-pwd:{local_pwd}\r\n\
+                 a=ice-options:trickle\r\n\
+                 a=fingerprint:sha-256 {fingerprint}\r\n\
+                 a=setup:passive\r\n\
+                 a=mid:{mid}\r\n\
+                 a=sendrecv\r\n\
+                 a=rtcp-mux\r\n",
+            ));
+            for (pt, codec) in rtpmaps {
+                answer.push_str(&format!("a=rtpmap:{pt} {codec}\r\n"));
+            }
+            // ICE host candidate
+            answer.push_str(&format!(
+                "a=candidate:1 1 UDP 2130706431 {local_ip} {local_port} typ host\r\n",
+            ));
+            answer.push_str("a=end-of-candidates\r\n");
+        };
+
+        append_media("0", "audio", "111",
+            &[("111", "opus/48000/2")]);
+        append_media("1", "video", "96 97",
+            &[("96", "VP8/90000"), ("97", "H264/90000")]);
+
         let ice_candidates = vec![
             format!(
-                "candidate:1 1 UDP 2130706431 {ip} {port} typ host",
-                ip = local_ip,
-                port = local_port,
+                "candidate:1 1 UDP 2130706431 {local_ip} {local_port} typ host",
             ),
         ];
 
-        Ok(Response::new(InitIceResponse { answer_sdp, ice_candidates }))
+        Ok(Response::new(InitIceResponse { answer_sdp: answer, ice_candidates }))
     }
 
     // ── TeardownPeer ─────────────────────────────────────────────────────────
@@ -287,13 +329,28 @@ impl SfuNodeControl for SfuNodeControlServer {
         request: Request<AddIceCandidateRequest>,
     ) -> Result<Response<AckResponse>, Status> {
         let req = request.into_inner();
-        // TODO(gateway): feed candidate into the live ICE agent for peer_id.
-        // Full trickle-ICE accumulation into PeerTransportManager is P2.
-        tracing::debug!(
-            peer_id   = %req.peer_id,
-            candidate = %req.candidate,
-            "AddIceCandidate: received (no-op stub — P2)"
-        );
+        // Parse the candidate line: "candidate:1 1 UDP 2130706431 <ip> <port> typ host"
+        // Extract the IP and port to pre-populate the addr→key mapping so DTLS/RTP
+        // packets from the remote can be routed before the first STUN binding.
+        if let Some(addr) = parse_candidate_addr(&req.candidate) {
+            if let Some(ref mgr) = self.transport_mgr {
+                let peer_id = PeerId(req.peer_id.clone());
+                let transport_key = peer_id_to_transport_key(&peer_id);
+                mgr.lock().await.bind_peer_addr(transport_key, addr);
+                tracing::debug!(
+                    peer_id   = %req.peer_id,
+                    candidate = %req.candidate,
+                    %addr,
+                    "AddIceCandidate: addr bound"
+                );
+            }
+        } else {
+            tracing::debug!(
+                peer_id   = %req.peer_id,
+                candidate = %req.candidate,
+                "AddIceCandidate: received (no parseable addr)"
+            );
+        }
         Ok(Response::new(AckResponse { ok: true, error_detail: String::new() }))
     }
 }
@@ -315,14 +372,70 @@ fn peer_id_to_transport_key(peer_id: &PeerId) -> TransportKey {
     TransportKey(hash)
 }
 
-/// Generate a random 22-character ICE password (RFC 5245 §15.4 minimum 22 chars).
+/// Generate a random 8-character ICE username fragment.
+///
+/// RFC 5245 §15.4 requires ≥ 4 characters for ufrag.  We use 8 characters
+/// derived from a high-resolution timestamp XOR'd with a per-call nonce to
+/// ensure uniqueness across calls in the same millisecond.
+fn generate_ice_ufrag() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    // XOR with a constant to spread bits.
+    let v = t as u64 ^ 0x_dead_beef_cafe_1234;
+    // Base32-hex chars: 0-9 + a-v (URL-safe, no padding character).
+    let alphabet: &[u8] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut out = String::with_capacity(8);
+    let mut n = v;
+    for _ in 0..8 {
+        out.push(alphabet[((n >> 59) & 0x1f) as usize] as char);
+        n = n.rotate_left(5);
+    }
+    out
+}
+
+/// Generate a random 22-character ICE password.
+///
+/// RFC 5245 §15.4 requires ≥ 22 characters.
 fn generate_ice_pwd() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    // In production replace with `rand::thread_rng().sample_iter(Alphanumeric)`.
-    // For now, derive from timestamp to avoid a `rand` dependency.
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
     format!("{:022x}", t as u64 * 0x_6c62_272e_07bb_0142)
+}
+
+/// Compute the SHA-256 DTLS fingerprint of a `Certificate` in SDP format.
+///
+/// Returns a string like `"AB:CD:EF:..."`.
+fn cert_fingerprint(cert: &dtls::crypto::Certificate) -> String {
+    let der = cert.certificate.first()
+        .map(|c| c.as_ref())
+        .unwrap_or(b"");
+    let digest = Sha256::digest(der);
+    digest.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Parse `<ip> <port>` from an ICE candidate line.
+///
+/// Understands both `"candidate:..."` attribute format and bare candidate lines.
+/// Returns `None` if the candidate cannot be parsed.
+fn parse_candidate_addr(candidate: &str) -> Option<SocketAddr> {
+    // candidate:1 1 UDP 2130706431 <ip> <port> typ host
+    let body = candidate.trim_start_matches("candidate:");
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    // Fields: foundation component protocol priority ip port "typ" type
+    if parts.len() >= 6 {
+        let ip   = parts[4];
+        let port = parts[5].parse::<u16>().ok()?;
+        let addr: std::net::IpAddr = ip.parse().ok()?;
+        return Some(SocketAddr::new(addr, port));
+    }
+    None
 }

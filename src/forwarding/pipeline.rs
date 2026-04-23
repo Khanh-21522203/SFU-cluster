@@ -333,6 +333,17 @@ impl ForwardingPipeline {
         self.transport_mgr = Some(Arc::new(Mutex::new(mgr)));
     }
 
+    /// Attach a pre-wrapped `PeerTransportManager` Arc so the same instance
+    /// can be shared with the gRPC `SfuNodeControlServer`.
+    pub fn set_transport_manager_arc(&mut self, mgr: Arc<Mutex<PeerTransportManager>>) {
+        self.transport_mgr = Some(mgr);
+    }
+
+    /// Return a clone of the transport manager Arc, if set.
+    pub fn transport_manager_arc(&self) -> Option<Arc<Mutex<PeerTransportManager>>> {
+        self.transport_mgr.clone()
+    }
+
     /// Attach a relay egress sender for cross-node subscriber forwarding.
     ///
     /// Call once at startup after `RelayConnectionManager::new()` returns.
@@ -340,6 +351,19 @@ impl ForwardingPipeline {
     /// through the QUIC relay rather than silently dropped.
     pub fn set_relay_sender(&mut self, sender: Arc<dyn RelayEgressSender>) {
         self.router.set_relay_sender(sender);
+    }
+
+    /// Process a single inbound RTP or RTCP datagram from the shared UDP socket.
+    ///
+    /// Used by the node-role UDP receive loop after STUN/DTLS demux has
+    /// already been handled.  The `transport_key` must already be resolved
+    /// from the packet's source address via `PeerTransportManager::key_for_addr`.
+    pub fn process_rtp_rtcp(&self, transport_key: TransportKey, data: Bytes) {
+        match classify_packet(&data) {
+            PacketKind::Rtp  => self.handle_rtp(transport_key, data),
+            PacketKind::Rtcp => self.handle_rtcp(&data),
+            _ => {}
+        }
     }
 
     /// Spawn a task that consumes `TransportEvent`s emitted by the transport

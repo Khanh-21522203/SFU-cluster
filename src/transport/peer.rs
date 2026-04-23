@@ -62,12 +62,18 @@ const SRTP_KEY_MATERIAL_LEN: usize = 60;
 // ---------------------------------------------------------------------------
 
 /// Configuration for one peer's transport session.
+/// Configuration for one peer's transport session.
 ///
 /// Created by the gateway/signaling layer after SDP negotiation completes.
 #[derive(Clone)]
 pub struct PeerTransportConfig {
     /// DTLS certificate for this SFU node (shared across all sessions).
     pub certificate:    Arc<Certificate>,
+    /// ICE username fragment for this session (our local ufrag).
+    ///
+    /// The browser sends `USERNAME = "{local_ufrag}:{remote_ufrag}"` in ICE
+    /// Binding Requests.  We index this to route STUN to the right peer.
+    pub local_ufrag:    String,
     /// ICE password for this session (our local password — used for HMAC in STUN responses).
     pub local_pwd:      String,
     /// Whether this SFU is the DTLS client (`true`) or server (`false`).
@@ -359,9 +365,15 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// Manages all active peer transport sessions on this SFU node.
 pub struct PeerTransportManager {
-    transports: HashMap<TransportKey, PeerTransport>,
-    event_tx:   mpsc::Sender<TransportEvent>,
-    local_addr: SocketAddr,
+    transports:   HashMap<TransportKey, PeerTransport>,
+    event_tx:     mpsc::Sender<TransportEvent>,
+    local_addr:   SocketAddr,
+    /// ICE ufrag → TransportKey routing table.
+    /// Populated by `register()`, used by `handle_stun_any()`.
+    ufrag_to_key: HashMap<String, TransportKey>,
+    /// SocketAddr → TransportKey routing table.
+    /// Populated by `bind_peer_addr()` on `PeerAddrResolved`; used for DTLS/RTP routing.
+    addr_to_key:  HashMap<SocketAddr, TransportKey>,
 }
 
 impl PeerTransportManager {
@@ -375,15 +387,23 @@ impl PeerTransportManager {
     ) -> (Self, mpsc::Receiver<TransportEvent>) {
         let (tx, rx) = mpsc::channel(event_capacity);
         (
-            Self { transports: HashMap::new(), event_tx: tx, local_addr },
+            Self {
+                transports:   HashMap::new(),
+                event_tx:     tx,
+                local_addr,
+                ufrag_to_key: HashMap::new(),
+                addr_to_key:  HashMap::new(),
+            },
             rx,
         )
     }
 
     /// Register a new peer transport session.
     ///
-    /// Called by the gateway after SDP negotiation.
+    /// Called by the gateway after SDP negotiation.  Also indexes
+    /// `config.local_ufrag` for ufrag-based STUN routing.
     pub fn register(&mut self, transport_key: TransportKey, config: PeerTransportConfig) {
+        self.ufrag_to_key.insert(config.local_ufrag.clone(), transport_key);
         self.transports.insert(
             transport_key,
             PeerTransport::new(transport_key, config, self.event_tx.clone()),
@@ -393,6 +413,9 @@ impl PeerTransportManager {
 
     /// Remove a peer transport session on teardown.
     pub fn unregister(&mut self, transport_key: TransportKey) {
+        // Also clean up routing tables.
+        self.ufrag_to_key.retain(|_, v| *v != transport_key);
+        self.addr_to_key.retain(|_, v| *v != transport_key);
         self.transports.remove(&transport_key);
         tracing::debug!(transport_key = transport_key.0, "transport: unregistered");
     }
@@ -402,9 +425,51 @@ impl PeerTransportManager {
         self.transports.contains_key(&transport_key)
     }
 
-    /// Handle an inbound STUN Binding Request.
+    /// Bind a resolved peer address to a `TransportKey`.
     ///
-    /// Called by `pipeline.rs` when `classify_packet()` returns `PacketKind::Stun`.
+    /// Call this from the `PeerAddrResolved` event handler so that subsequent
+    /// DTLS/RTP packets from `peer_addr` can be routed without STUN parsing.
+    pub fn bind_peer_addr(&mut self, transport_key: TransportKey, peer_addr: SocketAddr) {
+        self.addr_to_key.insert(peer_addr, transport_key);
+    }
+
+    /// Look up the `TransportKey` for an established peer address.
+    ///
+    /// Returns `None` until ICE has resolved (i.e. `PeerAddrResolved` has fired
+    /// and `bind_peer_addr` has been called).
+    pub fn key_for_addr(&self, addr: SocketAddr) -> Option<TransportKey> {
+        self.addr_to_key.get(&addr).copied()
+    }
+
+    /// Handle an inbound STUN Binding Request by routing via the ICE ufrag.
+    ///
+    /// Parses the `USERNAME` attribute from the binding request.  The format
+    /// is `"server_ufrag:client_ufrag"`; we extract the server ufrag (before
+    /// `:`) and look up the matching `TransportKey` in `ufrag_to_key`.
+    ///
+    /// Returns `Some(TransportKey)` if routing succeeded, `None` if the ufrag
+    /// is unknown (packet is discarded).
+    pub fn handle_stun_any(
+        &mut self,
+        data:       &[u8],
+        src_addr:   SocketAddr,
+        udp_sender: Arc<dyn UdpSender>,
+    ) -> Option<TransportKey> {
+        let req = stun::parse_binding_request(data)?;
+        // USERNAME = "server_ufrag:client_ufrag" → our ufrag is the first part.
+        let username  = req.username.as_deref().unwrap_or("");
+        let local_ufrag = username.split(':').next().unwrap_or("");
+        let key = *self.ufrag_to_key.get(local_ufrag)?;
+        if let Some(t) = self.transports.get_mut(&key) {
+            t.handle_stun(data, src_addr, udp_sender, self.local_addr);
+        }
+        Some(key)
+    }
+
+    /// Handle an inbound STUN Binding Request with an explicit `TransportKey`.
+    ///
+    /// Called by `pipeline.rs` when the transport key is already known
+    /// (e.g. per-peer ingress channel).
     pub fn handle_stun(
         &mut self,
         transport_key: TransportKey,
@@ -446,6 +511,7 @@ mod tests {
     fn test_config(cert: Arc<Certificate>) -> PeerTransportConfig {
         PeerTransportConfig {
             certificate:    cert,
+            local_ufrag:    "testufrag".to_string(),
             local_pwd:      "testpwd-twenty-four-chars".to_string(),
             is_dtls_client: false,
         }
