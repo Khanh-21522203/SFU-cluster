@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use crate::config::GatewayConfig;
 use crate::control::room_manager::RoomManagerApi;
+use crate::control::subscription_engine::SubscriptionEngineApi;
 use crate::rpc::sfu_node_pool::SfuNodeClientPool;
 use crate::types::{RoomEvent, SfuResult};
 
@@ -90,18 +91,18 @@ impl GatewayRuntimeConfig {
 
 /// Spawn all gateway services (WebSocket + NotifyDispatcher) and return.
 ///
-/// This is called by `main.rs` for the `gateway` and `full` roles.
-///
 /// # Parameters
-/// - `config`    — runtime gateway config
-/// - `room_mgr`  — Room Manager handle (shared with control plane)
-/// - `sfu_pool`  — SFU node gRPC connection pool
-/// - `event_rx`  — subscribe end of the Room Manager's event broadcast
+/// - `config`     — runtime gateway config
+/// - `room_mgr`   — Room Manager handle (shared with control plane)
+/// - `sfu_pool`   — SFU node gRPC connection pool
+/// - `event_rx`   — subscribe end of the Room Manager's event broadcast
+/// - `sub_engine` — Subscription Engine for UpdateSubscription layer hints
 pub async fn spawn(
-    config:   GatewayRuntimeConfig,
-    room_mgr: Arc<dyn RoomManagerApi>,
-    sfu_pool: Arc<SfuNodeClientPool>,
-    event_rx: tokio::sync::broadcast::Receiver<RoomEvent>,
+    config:     GatewayRuntimeConfig,
+    room_mgr:   Arc<dyn RoomManagerApi>,
+    sfu_pool:   Arc<SfuNodeClientPool>,
+    event_rx:   tokio::sync::broadcast::Receiver<RoomEvent>,
+    sub_engine: Arc<dyn SubscriptionEngineApi>,
 ) -> SfuResult<()> {
     let config   = Arc::new(config);
     let registry = Arc::new(SessionRegistry::new());
@@ -119,6 +120,7 @@ pub async fn spawn(
         sfu_pool,
         registry,
         rate_lim,
+        sub_engine,
     }
     .serve(ws_addr)
     .await

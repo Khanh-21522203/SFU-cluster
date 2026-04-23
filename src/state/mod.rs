@@ -186,7 +186,7 @@ impl Default for StateStoreConfig {
 ///
 /// Returns `SfuError::Internal` if any layer fails to initialise.
 /// The caller (main binary) should treat this as fatal.
-pub async fn init(cfg: &StateStoreConfig) -> SfuResult<Arc<dyn ClusterStateStore>> {
+pub async fn init(cfg: &StateStoreConfig) -> SfuResult<(Arc<dyn ClusterStateStore>, tokio::sync::mpsc::Receiver<NodeId>)> {
     // ---- 1. Raft log store ------------------------------------------------
     let log_store = RedbRaftLogStore::open(&cfg.raft)
         .map_err(|e| SfuError::Internal(format!("Failed to open Raft log store: {}", e)))?;
@@ -340,14 +340,9 @@ pub async fn init(cfg: &StateStoreConfig) -> SfuResult<Arc<dyn ClusterStateStore
         }
     });
 
-    // TODO: Wire _death_rx to Node Health Monitor when NHM is implemented.
-    // For now, drain silently so the channel does not fill up.
-    tokio::spawn(async move {
-        let mut death_rx = _death_rx;
-        while let Some(node_id) = death_rx.recv().await {
-            tracing::warn!(node_id = %node_id.0, "NHM stub: node declared Dead (unhandled)");
-        }
-    });
+    // Death events are returned to the caller so the Node Health Monitor
+    // (or main.rs bootstrap) can wire them into the NHM. The caller must
+    // consume the channel; if dropped, SWIM still runs correctly.
 
     // ---- 9. Assemble and return -------------------------------------------
     let store = Arc::new(ClusterStateStoreImpl::new(
@@ -362,5 +357,5 @@ pub async fn init(cfg: &StateStoreConfig) -> SfuResult<Arc<dyn ClusterStateStore
         "ClusterStateStore initialised (Raft + SWIM gossip)"
     );
 
-    Ok(store)
+    Ok((store, _death_rx))
 }

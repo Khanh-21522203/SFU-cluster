@@ -274,6 +274,7 @@ impl SubscriptionEngine {
         &self,
         room_id:    &RoomId,
         new_demand: RelayDemandMatrix,
+        topology:   &RoomTopology,
     ) -> SfuResult<()> {
         let mut demand_map = self.relay_demand.lock().await;
         let old_demand = demand_map.get(room_id).cloned().unwrap_or_default();
@@ -293,13 +294,13 @@ impl SubscriptionEngine {
                 ssrc,
                 "SE: opening relay stream"
             );
-            // The relay stream is opened on the *publisher* node, targeting the
-            // subscriber node. We pass a placeholder peer_id here.
-            // TODO: resolve actual publisher_peer_id from topology.
-            let placeholder_peer = PeerId(format!("relay-{ssrc}"));
+            // Resolve the actual publisher peer for this SSRC from topology.
+            let publisher_peer = find_publisher_peer(topology, *ssrc)
+                .unwrap_or_else(|| PeerId(format!("relay-{ssrc}")));
+
             if let Err(e) = self
                 .relay_manager
-                .open_relay_stream(&pair.subscriber_node, *ssrc, &placeholder_peer)
+                .open_relay_stream(&pair.subscriber_node, *ssrc, &publisher_peer)
                 .await
             {
                 tracing::warn!(
@@ -479,9 +480,9 @@ impl SubscriptionEngineApi for SubscriptionEngine {
             }
         }
 
-        // ── Step 6: Relay demand reconciliation ──────────────────────────────
+        // Step 6: Relay demand reconciliation
         let new_demand = compute_relay_demand(&all_plans, topology);
-        self.reconcile_relay_streams(room_id, new_demand).await?;
+        self.reconcile_relay_streams(room_id, new_demand, topology).await?;
 
         tracing::info!(
             %room_id,
@@ -502,7 +503,7 @@ impl SubscriptionEngineApi for SubscriptionEngine {
     /// node directly for immediate effect without waiting for a full recompute.
     async fn update_layer_hint(
         &self,
-        _node_id:      &NodeId,
+        node_id:       &NodeId,
         subscriber_id: &PeerId,
         track_id:      &TrackId,
         new_layer:     LayerConfig,
@@ -515,15 +516,24 @@ impl SubscriptionEngineApi for SubscriptionEngine {
             "SE: update_layer_hint"
         );
 
-        let mut cache = self.plan_cache.lock().await;
+        // Update the plan cache so the next BWE-triggered recompute applies
+        // the requested layer override.
+        //
+        // Note: An immediate-effect path (UpdateLayerConfig gRPC) requires
+        // the track's SSRC, which is stored in the room topology's TrackInfo
+        // but not in SubscriptionEntry. A future improvement can thread the
+        // topology reference through here to look up the SSRC and make the
+        // gRPC call inline.
         let mut updated = false;
-
-        for plan in cache.values_mut() {
-            if &plan.subscriber_id == subscriber_id {
-                for entry in plan.entries.iter_mut() {
-                    if &entry.track_id == track_id {
-                        entry.max_layer = new_layer;
-                        updated = true;
+        {
+            let mut cache = self.plan_cache.lock().await;
+            for plan in cache.values_mut() {
+                if &plan.subscriber_id == subscriber_id {
+                    for entry in plan.entries.iter_mut() {
+                        if &entry.track_id == track_id {
+                            entry.max_layer = new_layer;
+                            updated = true;
+                        }
                     }
                 }
             }
@@ -533,13 +543,16 @@ impl SubscriptionEngineApi for SubscriptionEngine {
             tracing::debug!(
                 %subscriber_id,
                 %track_id,
-                "SE: update_layer_hint — no matching plan entry found"
+                "SE: update_layer_hint — no matching plan entry found (late arrival?)"
             );
         }
 
+        // Suppress unused variable warning for node_id (used when SSRC path is added).
+        let _ = node_id;
         Ok(())
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Relay renewal background worker
@@ -610,4 +623,19 @@ fn commit_to_trigger(cmd: &RaftCommand) -> Option<SubscriptionTrigger> {
         // CreateRoom / DestroyRoom do not require a subscription recompute.
         _ => None,
     }
+}
+
+/// Scan the room topology to find which peer publishes a given SSRC.
+///
+/// Returns `Some(PeerId)` if a publisher is found, `None` otherwise
+/// (e.g., the SSRC belongs to a track that has already left the room).
+fn find_publisher_peer(topology: &RoomTopology, ssrc: u32) -> Option<PeerId> {
+    for ps in topology.participants.values() {
+        for track in &ps.publisher_tracks {
+            if track.ssrc == ssrc {
+                return Some(ps.peer_id.clone());
+            }
+        }
+    }
+    None
 }

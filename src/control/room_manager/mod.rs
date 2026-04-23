@@ -66,6 +66,13 @@ pub trait RoomManagerApi: Send + Sync {
     async fn participant_leave(&self, room_id: &RoomId, peer_id: &PeerId) -> SfuResult<()>;
     async fn handle_node_failed(&self, node_id: &NodeId) -> SfuResult<()>;
     async fn handle_rebalancing_needed(&self, node_id: &NodeId) -> SfuResult<()>;
+    /// Return all room IDs currently pinned to a given SFU node.
+    fn rooms_on_node(&self, node_id: &NodeId) -> Vec<RoomId>;
+    /// Subscribe to room events (participant join/leave, ICE restart).
+    ///
+    /// Each call returns a new `Receiver` from the same broadcast channel.
+    /// Callers should subscribe once at startup and drive the channel in a loop.
+    fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<RoomEvent>;
 }
 
 // ---------------------------------------------------------------------------
@@ -592,6 +599,13 @@ impl RoomManagerApi for RoomManager {
         }
 
         Ok(())
+    }
+    fn rooms_on_node(&self, node_id: &NodeId) -> Vec<RoomId> {
+        self.topology_tracker.rooms_on_node(node_id)
+    }
+
+    fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<RoomEvent> {
+        self.event_tx.subscribe()
     }
 }
 

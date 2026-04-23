@@ -31,10 +31,14 @@
 use crate::control::health::failure::FailureDeclarationWorker;
 use crate::control::health::rebalancing::RebalancingEvaluator;
 use crate::control::room_manager::RoomManagerApi;
+use crate::state::gossip::cache::GossipCache;
+use crate::state::gossip::entry::GossipEntry;
 use crate::state::ClusterStateStore;
 use crate::state::raft::commands::RaftCommand; // used by FailureDeclarationWorker (indirect dep)
 #[allow(unused_imports)]
 use crate::types::*;
+use crate::rpc::policy_proto;
+use prost::Message;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -212,20 +216,16 @@ impl NodeHealthMonitor {
         node_id:        &NodeId,
         failure_worker: &FailureDeclarationWorker,
     ) {
-        // Collect affected rooms from the topology (gossip hot tier is fine here
-        // since we only need the room list for the audit record).
-        let _cluster = self.state_store.get_cluster_snapshot();
-        let rooms_affected = self.state_store
-            .get_cluster_snapshot()
-            .nodes
-            .iter()
-            .filter(|n| &n.node_id == node_id)
-            .flat_map(|_| {
-                // TODO: once topology API is plumbed end-to-end, query rooms from
-                // the Raft state machine. For now collect from gossip snapshot.
-                vec![] as Vec<RoomId>
-            })
-            .collect::<Vec<_>>();
+        // Use the RoomManager's topology tracker to collect affected rooms.
+        // This is the canonical source of truth for which rooms are pinned
+        // to a given node in this process.
+        let rooms_affected = self.room_manager.rooms_on_node(node_id);
+
+        tracing::info!(
+            %node_id,
+            rooms = rooms_affected.len(),
+            "NHM: collecting affected rooms for dead node"
+        );
 
         failure_worker
             .declare_failed(node_id, rooms_affected)
@@ -292,6 +292,11 @@ impl NodeHealthMonitor {
             self.config.heartbeat_interval_ms * self.config.missed_hb_threshold as u64,
         );
 
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
         let mut hb = self.heartbeats.lock().expect("nhm heartbeats lock");
         for record in hb.values_mut() {
             if record.last_seen.elapsed() > hb_ttl {
@@ -301,9 +306,39 @@ impl NodeHealthMonitor {
                     missed  = record.missed,
                     "NHM: heartbeat stale — marking Suspect in gossip"
                 );
-                // Update gossip entry to reflect Suspect health.
-                // The placement policy reads this and avoids Suspect nodes.
-                // TODO: publish updated NodeCapacity to gossip via state_store.
+
+                // Update gossip entry so the placement policy avoids this node.
+                let mut cap = record.capacity.clone();
+                cap.health = NodeHealth::Suspect;
+                cap.reported_at_unix_ms = now_ms;
+
+                // Encode with prost (same format used by GossipCache::publish_node_capacity).
+                let proto_cap = policy_proto::NodeCapacity {
+                    node_id:               cap.node_id.0.clone(),
+                    region:                cap.region.clone(),
+                    data_center:           cap.data_center.clone(),
+                    cpu_load_pct:          cap.cpu_load_pct,
+                    active_streams:        cap.active_streams,
+                    egress_bandwidth_gbps: cap.egress_bandwidth_gbps,
+                    active_rooms:          cap.active_rooms,
+                    active_peers:          cap.active_peers,
+                    health:                policy_proto::NodeHealth::Suspect as i32,
+                    estimated_rtt_ms:      0.0,
+                };
+                let bytes = proto_cap.encode_to_vec();
+                let key   = format!("node/capacity/{}", cap.node_id.0);
+
+                self.state_store.publish_gossip(
+                    &key,
+                    GossipEntry::new(
+                        key.clone(),
+                        bytes,
+                        now_ms as u64,        // use timestamp as monotone version
+                        now_ms,
+                        self.local_node_id.clone(),
+                        Duration::from_secs(10), // TTL
+                    ),
+                );
             }
         }
     }

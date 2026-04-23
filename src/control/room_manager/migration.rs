@@ -17,6 +17,8 @@
 use crate::types::*;
 use crate::gateway::client::GatewayControlGrpcClient;
 use crate::rpc::sfu_node_pool::SfuNodeClientPool;
+use crate::state::ClusterStateStore;
+use crate::state::raft::commands::RaftCommand;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -98,6 +100,10 @@ pub struct MigrationState {
     pub started_at:  Instant,
     /// Error message if the migration failed.
     pub error:       Option<String>,
+    /// ICE credentials returned by the target node during Phase 1.
+    /// Populated after a successful `InitIce` RPC; used in Phase 3.
+    pub target_answer_sdp:       String,
+    pub target_ice_candidates:   Vec<String>,
 }
 
 impl MigrationState {
@@ -115,6 +121,8 @@ impl MigrationState {
             phase: MigrationPhase::Idle,
             started_at: Instant::now(),
             error: None,
+            target_answer_sdp:     String::new(),
+            target_ice_candidates: Vec::new(),
         }
     }
 
@@ -142,10 +150,12 @@ pub struct MigrationCoordinator {
     /// Active migrations keyed by PeerId.
     migrations: Mutex<HashMap<PeerId, MigrationState>>,
     rate_limiter: Arc<MigrationRateLimiter>,
-    /// Optional SFU node pool for Phase 4 TeardownPeer RPCs.
+    /// Optional SFU node pool for Phase 1 InitIce + Phase 4 TeardownPeer RPCs.
     sfu_pool: RwLock<Option<Arc<SfuNodeClientPool>>>,
     /// Optional gateway gRPC client for Phase 3 ICE restart signals.
     gateway:  RwLock<Option<Arc<GatewayControlGrpcClient>>>,
+    /// Optional state store for Phase 4 Raft placement commit.
+    state_store: RwLock<Option<Arc<dyn ClusterStateStore>>>,
 }
 
 impl MigrationCoordinator {
@@ -155,10 +165,11 @@ impl MigrationCoordinator {
             rate_limiter: Arc::new(MigrationRateLimiter::new(max_concurrent)),
             sfu_pool:     RwLock::new(None),
             gateway:      RwLock::new(None),
+            state_store:  RwLock::new(None),
         }
     }
 
-    /// Wire in the SFU node pool so Phase 4 can call `TeardownPeer`.
+    /// Wire in the SFU node pool so Phase 1 and Phase 4 can call RPC methods.
     pub fn set_sfu_pool(&self, pool: Arc<SfuNodeClientPool>) {
         *self.sfu_pool.write().unwrap() = Some(pool);
     }
@@ -168,8 +179,17 @@ impl MigrationCoordinator {
         *self.gateway.write().unwrap() = Some(client);
     }
 
+    /// Wire in the state store so Phase 4 can commit placement to Raft.
+    pub fn set_state_store(&self, store: Arc<dyn ClusterStateStore>) {
+        *self.state_store.write().unwrap() = Some(store);
+    }
+
     fn get_sfu_pool(&self) -> Option<Arc<SfuNodeClientPool>> {
         self.sfu_pool.read().unwrap().clone()
+    }
+
+    fn get_state_store(&self) -> Option<Arc<dyn ClusterStateStore>> {
+        self.state_store.read().unwrap().clone()
     }
 
     fn get_gateway(&self) -> Option<Arc<GatewayControlGrpcClient>> {
@@ -215,8 +235,38 @@ impl MigrationCoordinator {
             "Migration Phase 1: preparing target node"
         );
 
-        // TODO: gRPC call → target_node.PreparePeer(peer_id, room_id)
-        // On success, record the returned ICE credentials for use in Phase 3.
+        // Phase 1: Call InitIce on the target node to pre-allocate ICE/DTLS
+        // credentials. The returned answer_sdp and ice_candidates are stored
+        // for use in Phase 3 when signalling the ICE restart to the client.
+        if let Some(pool) = self.get_sfu_pool() {
+            match pool.get_or_connect(&target_node).await {
+                Ok(client) => {
+                    // Use a minimal SDP offer (no media sections; the target
+                    // node allocates ICE credentials and sends a bare answer).
+                    match client.init_ice(&peer_id, &state.room_id, "").await {
+                        Ok((answer_sdp, ice_candidates)) => {
+                            let mut map = self.migrations.lock().await;
+                            if let Some(s) = map.get_mut(&peer_id) {
+                                s.target_answer_sdp     = answer_sdp;
+                                s.target_ice_candidates = ice_candidates;
+                            }
+                            tracing::info!(%peer_id, %target_node,
+                                "Phase 1: InitIce on target node succeeded");
+                        }
+                        Err(e) => {
+                            tracing::warn!(%peer_id, %target_node, error = %e,
+                                "Phase 1: InitIce failed — migration may fail at ICE restart");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%peer_id, %target_node, error = %e,
+                        "Phase 1: cannot connect to target node for InitIce");
+                }
+            }
+        } else {
+            tracing::debug!(%peer_id, "Phase 1: sfu_pool not wired — skipping InitIce");
+        }
 
         let mut map = self.migrations.lock().await;
         map.insert(peer_id, state);
@@ -241,11 +291,14 @@ impl MigrationCoordinator {
             %peer_id,
             source = %state.source_node,
             target = %state.target_node,
-            "Migration Phase 2: opening pre-migration relay streams"
+            "Migration Phase 2: pre-migration relay (handled by SE on next Raft commit)"
         );
 
-        // TODO: Call source_node.BeginPreMigrationRelay(peer_id, target_node)
-        // This opens relay streams for the peer's subscriptions.
+        // The Subscription Engine automatically opens relay streams when the
+        // Raft PlaceParticipant commit arrives (Phase 4). There is no separate
+        // per-migration relay RPC in the current proto surface.
+        // This phase serves as a coordination marker so the state machine is
+        // always Phase 2 when Phase 3 fires.
 
         Ok(())
     }
@@ -303,7 +356,7 @@ impl MigrationCoordinator {
     /// Tear down the source node resources for the peer and commit the
     /// updated placement to Raft.
     pub async fn phase4_cleanup(&self, peer_id: &PeerId) -> SfuResult<()> {
-        let source_node = {
+        let (source_node, room_id, target_node) = {
             let mut map = self.migrations.lock().await;
             let state = map
                 .get_mut(peer_id)
@@ -313,9 +366,10 @@ impl MigrationCoordinator {
             tracing::info!(
                 %peer_id,
                 source = %state.source_node,
+                target = %state.target_node,
                 "Migration Phase 4: tearing down source node resources"
             );
-            state.source_node.clone()
+            (state.source_node.clone(), state.room_id.clone(), state.target_node.clone())
         };
 
         // Call TeardownPeer on the source SFU node to free ICE/DTLS/SRTP resources.
@@ -342,7 +396,38 @@ impl MigrationCoordinator {
             tracing::warn!(%peer_id, "Phase 4: sfu_pool not wired — TeardownPeer skipped");
         }
 
-        // TODO: Raft write: UpdatePlacement(peer → target_node)
+        // Phase 4b: Commit new placement to Raft so it becomes the durable source
+        // of truth. The Subscription Engine picks up the commit event and
+        // reconciles subscription tables + relay streams automatically.
+        if let Some(store) = self.get_state_store() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+
+            let cmd = RaftCommand::PlaceParticipant {
+                room_id:      room_id.clone(),
+                peer_id:      peer_id.clone(),
+                node_id:      target_node.clone(),
+                joined_at_ms: now_ms,
+            };
+            match store.write_command(cmd).await {
+                Ok(resp) => {
+                    tracing::info!(
+                        %peer_id,
+                        log_index   = resp.log_index,
+                        target_node = %target_node,
+                        "Phase 4: PlaceParticipant committed to Raft"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(%peer_id, error = %e,
+                        "Phase 4: Raft PlaceParticipant failed — peer may have split brain placement");
+                }
+            }
+        } else {
+            tracing::warn!(%peer_id, "Phase 4: state_store not wired — Raft placement not updated");
+        }
 
         // 500 ms drain window before hard close.
         time::sleep(Duration::from_millis(500)).await;

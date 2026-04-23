@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use crate::control::room_manager::RoomManagerApi;
+use crate::control::subscription_engine::SubscriptionEngineApi;
 use crate::rpc::sfu_node_pool::SfuNodeClientPool;
 use crate::types::SfuResult;
 
@@ -35,6 +36,7 @@ pub struct WsGatewayServer {
     pub sfu_pool:   Arc<SfuNodeClientPool>,
     pub registry:   Arc<SessionRegistry>,
     pub rate_lim:   Arc<RateLimiter>,
+    pub sub_engine: Arc<dyn SubscriptionEngineApi>,
 }
 
 impl WsGatewayServer {
@@ -72,16 +74,17 @@ impl WsGatewayServer {
             };
 
             // Clone Arcs for the task.
-            let config   = self.config.clone();
-            let room_mgr = self.room_mgr.clone();
-            let sfu_pool = self.sfu_pool.clone();
-            let registry = self.registry.clone();
-            let rate_lim = self.rate_lim.clone();
+            let config     = self.config.clone();
+            let room_mgr   = self.room_mgr.clone();
+            let sfu_pool   = self.sfu_pool.clone();
+            let registry   = self.registry.clone();
+            let rate_lim   = self.rate_lim.clone();
+            let sub_engine = self.sub_engine.clone();
 
             tokio::spawn(async move {
                 run_session(
                     ws_stream, peer_addr,
-                    config, room_mgr, sfu_pool, registry, rate_lim,
+                    config, room_mgr, sfu_pool, registry, rate_lim, sub_engine,
                 ).await;
             });
         }

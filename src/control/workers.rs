@@ -12,6 +12,7 @@
 //!
 //! See `docs/architecture.md § Background Workers`.
 
+use crate::control::room_manager::topology::TopologyTracker;
 use crate::relay::{RelayManagerApi, RelayStreamEvent};
 use crate::state::gossip::cache::GossipCache;
 use crate::state::gossip::entry::GossipEntry;
@@ -34,9 +35,12 @@ pub struct WorkerManager {
 impl WorkerManager {
     /// Spawn all background workers and return a manager that owns their handles.
     pub fn spawn_all(
-        local_node_id: NodeId,
-        relay_manager: Arc<dyn RelayManagerApi>,
-        gossip_cache:  Arc<GossipCache>,
+        local_node_id:    NodeId,
+        relay_manager:    Arc<dyn RelayManagerApi>,
+        gossip_cache:     Arc<GossipCache>,
+        topology_tracker: Arc<TopologyTracker>,
+        region:           String,
+        data_center:      String,
     ) -> Self {
         let mut handles = Vec::new();
 
@@ -44,6 +48,9 @@ impl WorkerManager {
         handles.push(spawn_heartbeat_sender(
             local_node_id.clone(),
             Arc::clone(&gossip_cache),
+            Arc::clone(&topology_tracker),
+            region,
+            data_center,
         ));
 
         // 2. Relay stream audit — 60 s (event-driven, listens for stale events)
@@ -51,11 +58,6 @@ impl WorkerManager {
 
         // 3. Gossip GC — 10 s
         handles.push(spawn_gossip_gc(Arc::clone(&gossip_cache)));
-
-        // Note: `session_gc` (idle room reaper) is implemented inside
-        // `room_manager::lifecycle::RoomGcWorker`. It is spawned by the Room Manager
-        // directly since it owns the topology tracker and state store references.
-        // The 5-min interval and 30-min idle TTL are configured there.
 
         Self { handles }
     }
@@ -83,8 +85,11 @@ impl WorkerManager {
 // ~1 probe interval so placement decisions everywhere use fresh capacity data.
 
 fn spawn_heartbeat_sender(
-    local_node_id: NodeId,
-    gossip_cache:  Arc<GossipCache>,
+    local_node_id:    NodeId,
+    gossip_cache:     Arc<GossipCache>,
+    topology_tracker: Arc<TopologyTracker>,
+    region:           String,
+    data_center:      String,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = time::interval(Duration::from_secs(1));
@@ -93,35 +98,26 @@ fn spawn_heartbeat_sender(
         loop {
             ticker.tick().await;
 
-            let capacity = collect_local_capacity(&local_node_id);
+            let capacity = collect_local_capacity(
+                &local_node_id,
+                &topology_tracker,
+                &region,
+                &data_center,
+            );
 
-            let key   = format!("node/capacity/{}", local_node_id);
-            let value = match serde_json::to_vec(&capacity) {
-                Ok(v)  => v,
-                Err(e) => {
-                    tracing::warn!(error = %e, "heartbeat_sender: serialize failed");
-                    continue;
-                }
-            };
-
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-
-            gossip_cache.upsert(GossipEntry::new(
-                key,
-                value,
-                1,                       // version — incremented externally once a counter is wired
-                now_ms,
+            if let Err(e) = gossip_cache.publish_node_capacity(
                 local_node_id.clone(),
-                Duration::from_millis(5_000), // TTL = 5 s
-            ));
+                &capacity,
+            ) {
+                tracing::warn!(error = %e, "heartbeat_sender: publish failed");
+                continue;
+            }
 
             tracing::trace!(
-                node_id = %local_node_id,
-                cpu     = capacity.cpu_load_pct,
-                streams = capacity.active_streams,
+                node_id       = %local_node_id,
+                cpu           = capacity.cpu_load_pct,
+                active_rooms  = capacity.active_rooms,
+                active_peers  = capacity.active_peers,
                 "heartbeat_sender: capacity published"
             );
         }
@@ -131,23 +127,36 @@ fn spawn_heartbeat_sender(
 /// Collect the current node's capacity snapshot from system counters.
 ///
 /// Reads CPU load from `/proc/loadavg` (1-min average / logical CPU count).
-/// Active stream / bandwidth counters are wired once the RTP router exposes
-/// `Arc<AtomicU64>` metrics handles. Until then they default to 0.
-fn collect_local_capacity(node_id: &NodeId) -> NodeCapacity {
+/// Active room/peer counts come from the in-process TopologyTracker.
+fn collect_local_capacity(
+    node_id:          &NodeId,
+    topology_tracker: &TopologyTracker,
+    region:           &str,
+    data_center:      &str,
+) -> NodeCapacity {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
 
+    // Count active peers by summing participants across rooms on this node.
+    let local_rooms  = topology_tracker.rooms_on_node(node_id);
+    let active_rooms = local_rooms.len() as u32;
+    let active_peers: u32 = local_rooms
+        .iter()
+        .filter_map(|rid| topology_tracker.get(rid))
+        .map(|t| t.participants.len() as u32)
+        .sum();
+
     NodeCapacity {
         node_id:               node_id.clone(),
-        region:                String::new(),  // TODO: read from NodeRegistration
-        data_center:           String::new(),  // TODO: read from NodeRegistration
+        region:                region.to_string(),
+        data_center:           data_center.to_string(),
         cpu_load_pct:          read_cpu_load_pct(),
-        active_streams:        0,              // TODO: wire RtpRouter metric counter
-        egress_bandwidth_gbps: 0.0,            // TODO: wire network interface stats
-        active_rooms:          0,              // TODO: wire topology tracker counter
-        active_peers:          0,              // TODO: wire topology tracker counter
+        active_streams:        active_peers * 2, // approximate: audio + video per peer
+        egress_bandwidth_gbps: 0.0,              // requires network interface stats
+        active_rooms,
+        active_peers,
         health:                NodeHealth::Alive,
         reported_at_unix_ms:   now_ms,
     }

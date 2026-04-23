@@ -25,8 +25,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio::net::TcpStream;
 
 use crate::control::room_manager::{JoinResponse, RoomManagerApi};
+use crate::control::subscription_engine::SubscriptionEngineApi;
 use crate::rpc::sfu_node_pool::SfuNodeClientPool;
-use crate::types::{NodeId, PeerId, RoomId, SfuError};
+use crate::types::{NodeId, PeerId, RoomId, SfuError, TrackId, LayerConfig};
 
 use super::auth::{validate_jwt, AuthToken};
 use super::notify::{ClientMessage, ServerMessage, SessionRegistry};
@@ -84,6 +85,7 @@ pub async fn run_session(
     sfu_pool:   Arc<SfuNodeClientPool>,
     registry:   Arc<SessionRegistry>,
     rate_lim:   Arc<RateLimiter>,
+    sub_engine: Arc<dyn SubscriptionEngineApi>,
 ) {
     let peer_ip = peer_addr.ip();
 
@@ -317,10 +319,35 @@ pub async fn run_session(
                 }
             }
 
-            // ── UpdateSubscription ────────────────────────────────────────────
-            ClientMessage::UpdateSubscription { config: _ } => {
-                // TODO(P2): forward to SubscriptionEngine.
-                tracing::debug!(%peer_addr, "gateway: UpdateSubscription (stub — P2)");
+            // ── UpdateSubscription ────────────────────────────────────────
+            ClientMessage::UpdateSubscription { config: sub_cfg } => {
+                if let SessionState::InRoom { ref node_id, ref peer_id, .. } = state {
+                    // Extract a (track_id, layer) hint from the first entry in config.
+                    // The full layer selection is driven by BWE; this provides an
+                    // explicit override when the client requests a specific quality.
+                    if let Some((track_id_str, layer)) = sub_cfg.as_object()
+                        .and_then(|m| m.iter().next())
+                        .and_then(|(k, v)| {
+                            let spatial  = v.get("spatial").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+                            let temporal = v.get("temporal").and_then(|x| x.as_u64()).unwrap_or(2) as u8;
+                            Some((k.clone(), LayerConfig { spatial, temporal }))
+                        })
+                    {
+                        let se  = Arc::clone(&sub_engine);
+                        let nid = node_id.clone();
+                        let pid = peer_id.clone();
+                        let tid = TrackId(track_id_str);
+                        tokio::spawn(async move {
+                            if let Err(e) = se.update_layer_hint(&nid, &pid, &tid, layer).await {
+                                tracing::warn!(error = %e, "gateway: update_layer_hint failed");
+                            }
+                        });
+                    }
+                } else {
+                    let _ = push_tx.try_send(ServerMessage::Error {
+                        code: 409, message: "not in a room".into(),
+                    });
+                }
             }
         }
     }
