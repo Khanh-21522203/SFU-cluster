@@ -37,9 +37,13 @@ pub enum RoomEvent {
     /// The Room Manager requests an ICE restart for a peer.
     ///
     /// Triggered by node failure recovery or voluntary migration.
-    /// The gateway must relay `new_ice_candidates` to the affected peer.
+    /// The gateway must relay the target node and ICE restart credentials to
+    /// the affected peer.
     IceRestartRequired {
         peer_id:        PeerId,
+        target_node_id: String,
+        ice_ufrag:      String,
+        ice_pwd:        String,
         /// ICE candidates on the new SFU node (from the InitIce response).
         ice_candidates: Vec<String>,
     },

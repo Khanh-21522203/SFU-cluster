@@ -1,0 +1,1062 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SFU Cluster Architecture Deep Diagram</title>
+<script>
+  (function () {
+    const saved = localStorage.getItem("sfu-diagram-theme");
+    const dark = saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    document.documentElement.classList.toggle("dark", dark);
+  })();
+</script>
+<style>
+  :root {
+    --bg: #f8f7f2;
+    --panel: #ffffff;
+    --panel-2: #eeece3;
+    --ink: #171716;
+    --body: #3c3c38;
+    --muted: #7c7b73;
+    --line: #d4d0c4;
+    --soft-line: #e5e1d6;
+    --zone: rgba(23, 23, 22, 0.035);
+    --zone-strong: rgba(23, 23, 22, 0.055);
+    --done: #547a57;
+    --done-soft: rgba(84, 122, 87, 0.13);
+    --mostly: #b8862b;
+    --mostly-soft: rgba(184, 134, 43, 0.14);
+    --partial: #c76340;
+    --partial-soft: rgba(199, 99, 64, 0.14);
+    --planned: #a8443f;
+    --planned-soft: rgba(168, 68, 63, 0.12);
+    --flow: #516f92;
+    --flow-soft: rgba(81, 111, 146, 0.14);
+    --purple: #75639a;
+    --purple-soft: rgba(117, 99, 154, 0.14);
+    --shadow: rgba(20, 20, 19, 0.10);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  html.dark {
+    --bg: #151515;
+    --panel: #20201e;
+    --panel-2: #2b2a27;
+    --ink: #f7f4ec;
+    --body: #d5d0c4;
+    --muted: #969185;
+    --line: #46443f;
+    --soft-line: #34332f;
+    --zone: rgba(247, 244, 236, 0.035);
+    --zone-strong: rgba(247, 244, 236, 0.065);
+    --done: #8dbb85;
+    --done-soft: rgba(141, 187, 133, 0.15);
+    --mostly: #d3aa58;
+    --mostly-soft: rgba(211, 170, 88, 0.15);
+    --partial: #e08662;
+    --partial-soft: rgba(224, 134, 98, 0.15);
+    --planned: #d46f68;
+    --planned-soft: rgba(212, 111, 104, 0.14);
+    --flow: #85a7cc;
+    --flow-soft: rgba(133, 167, 204, 0.15);
+    --purple: #aaa0cf;
+    --purple-soft: rgba(170, 160, 207, 0.16);
+    --shadow: rgba(0, 0, 0, 0.32);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--body);
+    font-family: var(--sans);
+    overflow: hidden;
+  }
+
+  .bar {
+    height: 68px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--soft-line);
+    background: var(--bg);
+  }
+
+  .title { min-width: 240px; }
+  h1 {
+    margin: 0;
+    color: var(--ink);
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: 0;
+  }
+
+  .sub {
+    margin-top: 3px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+
+  .chips {
+    flex: 1;
+    display: flex;
+    gap: 7px;
+    overflow-x: auto;
+    padding: 4px 0;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  .chip, .theme {
+    flex: none;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .chip:hover, .theme:hover {
+    border-color: var(--muted);
+    color: var(--ink);
+  }
+
+  .chip.on {
+    border-color: var(--flow);
+    background: var(--flow-soft);
+    color: var(--ink);
+  }
+
+  .wrap {
+    height: calc(100% - 68px);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 362px;
+    min-height: 0;
+  }
+
+  .stage {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .stage svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .side {
+    min-height: 0;
+    overflow: auto;
+    border-left: 1px solid var(--soft-line);
+    background: var(--panel);
+    padding: 14px;
+  }
+
+  .side-section {
+    border: 1px solid var(--soft-line);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 12px;
+    background: var(--bg);
+  }
+
+  .side h2 {
+    margin: 0 0 6px;
+    color: var(--ink);
+    font-size: 16px;
+    line-height: 1.2;
+  }
+
+  .side .meta {
+    margin-bottom: 10px;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  .side p {
+    margin: 0 0 10px;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .side ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+
+  .side li {
+    margin: 5px 0;
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+
+  .legend {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .legend span, .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--body);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    border: 1px solid currentColor;
+  }
+
+  .done { color: var(--done); }
+  .mostly { color: var(--mostly); }
+  .partial { color: var(--partial); }
+  .planned { color: var(--planned); }
+
+  .sources {
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+    line-height: 1.5;
+  }
+
+  .zone rect {
+    fill: var(--zone);
+    stroke: var(--line);
+    stroke-width: 1.2;
+    stroke-dasharray: 7 5;
+  }
+
+  .zone.hot rect {
+    fill: var(--zone-strong);
+  }
+
+  .zt {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+
+  .zs {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+
+  .node {
+    cursor: pointer;
+    transition: opacity 140ms ease, transform 140ms ease;
+  }
+
+  .node rect {
+    fill: var(--panel);
+    stroke: var(--line);
+    stroke-width: 1.4;
+  }
+
+  .node:hover rect {
+    stroke: var(--muted);
+  }
+
+  .node.sel rect {
+    stroke: var(--flow);
+    stroke-width: 2.4;
+  }
+
+  .node.done rect {
+    fill: var(--done-soft);
+    stroke: var(--done);
+  }
+
+  .node.mostly rect {
+    fill: var(--mostly-soft);
+    stroke: var(--mostly);
+  }
+
+  .node.partial rect {
+    fill: var(--partial-soft);
+    stroke: var(--partial);
+  }
+
+  .node.planned rect {
+    fill: var(--planned-soft);
+    stroke: var(--planned);
+    stroke-dasharray: 7 4;
+  }
+
+  .node.core rect {
+    fill: var(--flow-soft);
+    stroke: var(--flow);
+  }
+
+  .node.policy rect {
+    fill: var(--purple-soft);
+    stroke: var(--purple);
+  }
+
+  .nt {
+    fill: var(--ink);
+    font-size: 14px;
+    font-weight: 700;
+    pointer-events: none;
+  }
+
+  .nm {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    pointer-events: none;
+  }
+
+  .tag {
+    fill: var(--bg);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 800;
+    pointer-events: none;
+  }
+
+  .tag-bg.done { fill: var(--done); }
+  .tag-bg.mostly { fill: var(--mostly); }
+  .tag-bg.partial { fill: var(--partial); }
+  .tag-bg.planned { fill: var(--planned); }
+
+  .edge {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.8;
+    marker-end: url(#arrow-muted);
+    opacity: 0.62;
+  }
+
+  .edge.soft {
+    stroke-dasharray: 6 5;
+    opacity: 0.45;
+  }
+
+  .edge.control { stroke: var(--flow); marker-end: url(#arrow-flow); }
+  .edge.policy { stroke: var(--purple); marker-end: url(#arrow-purple); }
+
+  .elabel {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+    pointer-events: none;
+  }
+
+  .flowing .edge, .flowing .elabel, .flowing .node {
+    opacity: 0.18;
+  }
+
+  .flowing .zone {
+    opacity: 0.38;
+  }
+
+  .flowing .edge.lit {
+    opacity: 1;
+    stroke: var(--flow);
+    stroke-width: 3;
+    marker-end: url(#arrow-flow);
+    stroke-dasharray: 9 6;
+    animation: march 0.8s linear infinite;
+  }
+
+  .flowing .edge.lit.policy {
+    stroke: var(--purple);
+    marker-end: url(#arrow-purple);
+  }
+
+  .flowing .edge.lit.warn {
+    stroke: var(--partial);
+    marker-end: url(#arrow-partial);
+  }
+
+  .flowing .node.lit, .flowing .elabel.lit {
+    opacity: 1;
+  }
+
+  .flowing .node.lit rect {
+    stroke-width: 2.6;
+    stroke: var(--flow);
+  }
+
+  .flowing .node.lit.policy rect {
+    stroke: var(--purple);
+  }
+
+  .flowing .node.lit.warn rect {
+    stroke: var(--partial);
+  }
+
+  @keyframes march {
+    to { stroke-dashoffset: -15; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .flowing .edge.lit { animation: none; }
+  }
+
+  @media (max-width: 1050px) {
+    body { overflow: auto; }
+    .bar { height: auto; align-items: flex-start; flex-wrap: wrap; }
+    .wrap {
+      height: auto;
+      grid-template-columns: 1fr;
+    }
+    .stage { height: 78vh; min-height: 620px; }
+    .side { border-left: 0; border-top: 1px solid var(--soft-line); }
+  }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="title">
+    <h1>SFU Cluster Architecture</h1>
+    <div class="sub">done + not-done feature map</div>
+  </div>
+  <nav class="chips" id="chips" aria-label="architecture flows">
+    <button class="chip on" data-flow="all">All</button>
+    <button class="chip" data-flow="join">Join</button>
+    <button class="chip" data-flow="rtp">RTP hot path</button>
+    <button class="chip" data-flow="subscription">Subscription</button>
+    <button class="chip" data-flow="relay">Relay</button>
+    <button class="chip" data-flow="failure">Failure</button>
+    <button class="chip" data-flow="migration">Migration</button>
+    <button class="chip" data-flow="admin">Admin</button>
+    <button class="chip" data-flow="correctness">Correctness</button>
+    <button class="chip" data-flow="policy">Policy fallback</button>
+    <button class="chip" data-flow="gaps">All gaps</button>
+  </nav>
+  <button class="theme" id="themeToggle">Theme</button>
+</header>
+
+<main class="wrap">
+  <section class="stage" id="stage">
+    <svg viewBox="0 0 1840 1120" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Deep architecture diagram of the SFU Cluster project">
+      <defs>
+        <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" style="fill: var(--muted)"></path>
+        </marker>
+        <marker id="arrow-flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" style="fill: var(--flow)"></path>
+        </marker>
+        <marker id="arrow-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" style="fill: var(--purple)"></path>
+        </marker>
+        <marker id="arrow-partial" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" style="fill: var(--partial)"></path>
+        </marker>
+      </defs>
+
+      <g class="zone" data-zone="external">
+        <rect x="30" y="92" width="205" height="640" rx="18"></rect>
+        <text class="zt" x="52" y="122">External</text>
+        <text class="zs" x="52" y="141">clients and operators</text>
+      </g>
+      <g class="zone hot" data-zone="entry">
+        <rect x="270" y="92" width="260" height="875" rx="18"></rect>
+        <text class="zt" x="292" y="122">Entry and API</text>
+        <text class="zs" x="292" y="141">gateway, admin, role dispatch</text>
+      </g>
+      <g class="zone" data-zone="control">
+        <rect x="570" y="92" width="475" height="875" rx="18"></rect>
+        <text class="zt" x="592" y="122">Control Plane</text>
+        <text class="zs" x="592" y="141">room, subscriptions, health</text>
+      </g>
+      <g class="zone" data-zone="state">
+        <rect x="1080" y="92" width="280" height="875" rx="18"></rect>
+        <text class="zt" x="1102" y="122">State and Policy</text>
+        <text class="zs" x="1102" y="141">Raft, SWIM, policy RPC</text>
+      </g>
+      <g class="zone hot" data-zone="node">
+        <rect x="1395" y="92" width="410" height="875" rx="18"></rect>
+        <text class="zt" x="1417" y="122">SFU Node Data Plane</text>
+        <text class="zs" x="1417" y="141">UDP, ICE/DTLS/SRTP, RTP, relay</text>
+      </g>
+      <g class="zone" data-zone="foundation">
+        <rect x="270" y="995" width="1535" height="92" rx="18"></rect>
+        <text class="zt" x="292" y="1026">Foundation</text>
+        <text class="zs" x="292" y="1045">proto contracts, domain types, TOML config, generated tonic code</text>
+      </g>
+
+      <path id="e-client-gw" class="edge control" d="M210,207 C245,205 260,205 295,205"></path>
+      <path id="e-client-node" class="edge control" d="M210,292 C565,300 1010,266 1425,240"></path>
+      <path id="e-client-admin" class="edge soft" d="M210,410 C250,448 260,642 295,670"></path>
+      <path id="e-gw-auth" class="edge" d="M400,230 L400,264"></path>
+      <path id="e-auth-session" class="edge" d="M400,334 L400,392"></path>
+      <path id="e-session-rm" class="edge control" d="M505,430 C555,430 550,225 600,225"></path>
+      <path id="e-session-sfu" class="edge control" d="M505,470 C890,555 1175,506 1425,402"></path>
+      <path id="e-rm-state" class="edge control" d="M830,226 C930,220 1012,220 1112,225"></path>
+      <path id="e-rm-policy" class="edge policy" d="M830,256 C940,310 1035,342 1112,375"></path>
+      <path id="e-rm-sfu" class="edge control" d="M830,287 C1010,350 1230,350 1425,380"></path>
+      <path id="e-rm-se" class="edge control" d="M713,304 L713,362"></path>
+      <path id="e-se-policy" class="edge policy" d="M830,402 C930,405 1030,400 1112,412"></path>
+      <path id="e-se-state" class="edge" d="M830,442 C945,470 1028,300 1112,280"></path>
+      <path id="e-se-push" class="edge control" d="M830,480 C1010,595 1300,628 1515,630"></path>
+      <path id="e-se-relay" class="edge control" d="M830,510 C1060,780 1235,908 1425,910"></path>
+      <path id="e-raft-se" class="edge control" d="M1112,265 C1015,335 925,374 830,397"></path>
+      <path id="e-nhm-state" class="edge control" d="M830,665 C920,610 1025,535 1112,520"></path>
+      <path id="e-nhm-rm" class="edge control" d="M600,650 C560,540 560,340 600,285"></path>
+      <path id="e-gossip-nhm" class="edge control" d="M1112,555 C1010,590 930,635 830,650"></path>
+      <path id="e-relay-health" class="edge control" d="M1590,870 C1375,855 1010,790 830,690"></path>
+      <path id="e-admin-rm" class="edge control" d="M505,670 C565,620 555,260 600,260"></path>
+      <path id="e-admin-state" class="edge control" d="M505,670 C730,815 945,770 1112,585"></path>
+      <path id="e-admin-policy" class="edge policy soft" d="M505,695 C760,760 975,455 1112,430"></path>
+      <path id="e-node-subtable" class="edge" d="M1515,562 C1515,584 1578,584 1605,595"></path>
+      <path id="e-subtable-router" class="edge" d="M1605,665 L1605,742"></path>
+      <path id="e-transport-pipeline" class="edge" d="M1515,306 C1515,332 1605,332 1605,360"></path>
+      <path id="e-pipeline-srtp" class="edge" d="M1605,430 L1605,492"></path>
+      <path id="e-srtp-router" class="edge" d="M1515,562 C1470,642 1495,738 1532,785"></path>
+      <path id="e-router-rtcp" class="edge" d="M1678,760 C1740,720 1740,610 1692,591"></path>
+      <path id="e-router-relay" class="edge control" d="M1605,826 L1605,870"></path>
+      <path id="e-relay-router" class="edge control soft" d="M1515,870 C1455,835 1458,804 1532,790"></path>
+
+      <text class="elabel" data-e="e-client-gw" x="242" y="194">WS / gRPC signaling</text>
+      <text class="elabel" data-e="e-client-node" x="790" y="270">ICE / DTLS / SRTP over UDP</text>
+      <text class="elabel" data-e="e-session-rm" x="540" y="314">join / leave / offer</text>
+      <text class="elabel" data-e="e-rm-state" x="948" y="213">linearizable writes</text>
+      <text class="elabel" data-e="e-rm-policy" x="936" y="332">placement / cascade</text>
+      <text class="elabel" data-e="e-se-push" x="1050" y="565">UpdateSubscription snapshot</text>
+      <text class="elabel" data-e="e-se-relay" x="1060" y="792">relay demand</text>
+      <text class="elabel" data-e="e-raft-se" x="940" y="370">RaftCommit broadcast</text>
+      <text class="elabel" data-e="e-node-subtable" x="1620" y="575">Arc swap</text>
+      <text class="elabel" data-e="e-subtable-router" x="1620" y="715">atomic load</text>
+      <text class="elabel" data-e="e-router-relay" x="1620" y="855">remote subscribers</text>
+
+      <g class="node core done" data-k="client" transform="translate(55 170)">
+        <rect width="155" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="26">WebRTC app</text>
+        <text class="nm" x="16" y="47">browser / mobile</text>
+        <rect class="tag-bg done" x="114" y="10" width="31" height="18" rx="5"></rect>
+        <text class="tag" x="121" y="23">EXT</text>
+      </g>
+      <g class="node core done" data-k="media" transform="translate(55 255)">
+        <rect width="155" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="26">Media sockets</text>
+        <text class="nm" x="16" y="47">UDP RTP / RTCP</text>
+        <rect class="tag-bg done" x="109" y="10" width="36" height="18" rx="5"></rect>
+        <text class="tag" x="116" y="23">HOT</text>
+      </g>
+      <g class="node done" data-k="operator" transform="translate(55 375)">
+        <rect width="155" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="26">Operator</text>
+        <text class="nm" x="16" y="47">REST / gRPC admin</text>
+        <rect class="tag-bg done" x="103" y="10" width="42" height="18" rx="5"></rect>
+        <text class="tag" x="110" y="23">DONE</text>
+      </g>
+
+      <g class="node done" data-k="main" transform="translate(295 165)">
+        <rect width="210" height="65" rx="8"></rect>
+        <text class="nt" x="16" y="25">sfu-cluster binary</text>
+        <text class="nm" x="16" y="46">roles: gateway, node, control, full</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="auth" transform="translate(295 264)">
+        <rect width="210" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="25">Gateway guard</text>
+        <text class="nm" x="16" y="46">JWT / HMAC + token bucket</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node mostly" data-k="session" transform="translate(295 392)">
+        <rect width="210" height="96" rx="8"></rect>
+        <text class="nt" x="16" y="25">Gateway sessions</text>
+        <text class="nm" x="16" y="46">join / leave / ICE coded</text>
+        <text class="nm" x="16" y="63">SDP passthrough partial</text>
+        <text class="nm" x="16" y="80">WS framing partial</text>
+        <rect class="tag-bg mostly" x="156" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="163" y="22">MOST</text>
+      </g>
+      <g class="node done" data-k="notify" transform="translate(295 515)">
+        <rect width="210" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="25">Notify dispatcher</text>
+        <text class="nm" x="16" y="46">RoomEvent to WebSocket push</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="admin" transform="translate(295 625)">
+        <rect width="210" height="90" rx="8"></rect>
+        <text class="nt" x="16" y="25">Admin API</text>
+        <text class="nm" x="16" y="46">REST + tonic AdminService</text>
+        <text class="nm" x="16" y="63">drain, rebalance, evict</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node partial" data-k="admin-gaps" transform="translate(295 745)">
+        <rect width="210" height="90" rx="8"></rect>
+        <text class="nt" x="16" y="25">Admin gaps</text>
+        <text class="nm" x="16" y="46">capacity override not in Raft</text>
+        <text class="nm" x="16" y="63">room list and reload TODO</text>
+        <rect class="tag-bg partial" x="155" y="9" width="45" height="18" rx="5"></rect>
+        <text class="tag" x="162" y="22">PART</text>
+      </g>
+
+      <g class="node done" data-k="rm" transform="translate(600 185)">
+        <rect width="230" height="118" rx="8"></rect>
+        <text class="nt" x="16" y="25">Room Manager</text>
+        <text class="nm" x="16" y="46">create / destroy / join / leave</text>
+        <text class="nm" x="16" y="63">placement validation</text>
+        <text class="nm" x="16" y="80">topology tracker</text>
+        <text class="nm" x="16" y="97">4-phase migration coordinator</text>
+        <rect class="tag-bg done" x="181" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="188" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="se" transform="translate(600 362)">
+        <rect width="230" height="170" rx="8"></rect>
+        <text class="nt" x="16" y="25">Subscription Engine</text>
+        <text class="nm" x="16" y="46">plan builder + policy call</text>
+        <text class="nm" x="16" y="63">diff added / removed / changed</text>
+        <text class="nm" x="16" y="80">versioning + stale detection</text>
+        <text class="nm" x="16" y="97">gRPC push retry x5</text>
+        <text class="nm" x="16" y="114">relay demand calculator</text>
+        <text class="nm" x="16" y="131">layer update TODO(p2)</text>
+        <rect class="tag-bg done" x="181" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="188" y="22">DONE</text>
+      </g>
+      <g class="node mostly" data-k="nhm" transform="translate(600 620)">
+        <rect width="230" height="112" rx="8"></rect>
+        <text class="nt" x="16" y="25">Health and failure</text>
+        <text class="nm" x="16" y="46">SWIM deaths + stale scan</text>
+        <text class="nm" x="16" y="63">CPU window rebalancing</text>
+        <text class="nm" x="16" y="80">Bulk ICE restart not wired</text>
+        <rect class="tag-bg mostly" x="176" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="183" y="22">MOST</text>
+      </g>
+      <g class="node mostly" data-k="cascade" transform="translate(600 775)">
+        <rect width="230" height="82" rx="8"></rect>
+        <text class="nt" x="16" y="25">Cascade graph</text>
+        <text class="nm" x="16" y="46">calls CascadeRoutingPolicy</text>
+        <text class="nm" x="16" y="63">open / close not invoked here</text>
+        <rect class="tag-bg mostly" x="176" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="183" y="22">MOST</text>
+      </g>
+      <g class="node mostly" data-k="migration" transform="translate(850 775)">
+        <rect width="160" height="82" rx="8"></rect>
+        <text class="nt" x="16" y="25">Migration scaffold</text>
+        <text class="nm" x="16" y="46">credentials now carried</text>
+        <text class="nm" x="16" y="63">end-to-end recovery still needs proof</text>
+        <rect class="tag-bg mostly" x="106" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="113" y="22">MOST</text>
+      </g>
+
+      <g class="node done" data-k="raft" transform="translate(1112 185)">
+        <rect width="210" height="112" rx="8"></rect>
+        <text class="nt" x="16" y="25">Raft strong tier</text>
+        <text class="nm" x="16" y="46">openraft state machine</text>
+        <text class="nm" x="16" y="63">commands + log store</text>
+        <text class="nm" x="16" y="80">gRPC raft network</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node policy done" data-k="policy-executor" transform="translate(1112 348)">
+        <rect width="210" height="116" rx="8"></rect>
+        <text class="nt" x="16" y="25">Policy Executor</text>
+        <text class="nm" x="16" y="46">6 policy RPCs</text>
+        <text class="nm" x="16" y="63">50 ms deadline client</text>
+        <text class="nm" x="16" y="80">last-good + builtin fallback</text>
+        <text class="nm" x="16" y="97">panic isolated + SIGHUP</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="gossip" transform="translate(1112 505)">
+        <rect width="210" height="110" rx="8"></rect>
+        <text class="nt" x="16" y="25">Gossip hot tier</text>
+        <text class="nm" x="16" y="46">SWIM probe + suspicion</text>
+        <text class="nm" x="16" y="63">anti-entropy push</text>
+        <text class="nm" x="16" y="80">TTL cache + version upsert</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="policy-defaults" transform="translate(1112 670)">
+        <rect width="210" height="104" rx="8"></rect>
+        <text class="nt" x="16" y="25">Default policies</text>
+        <text class="nm" x="16" y="46">placement, subscription</text>
+        <text class="nm" x="16" y="63">layer hint, rebalancing</text>
+        <text class="nm" x="16" y="80">cascade, eviction</text>
+        <rect class="tag-bg done" x="161" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="168" y="22">DONE</text>
+      </g>
+
+      <g class="node done" data-k="transport" transform="translate(1425 190)">
+        <rect width="180" height="116" rx="8"></rect>
+        <text class="nt" x="16" y="25">Transport</text>
+        <text class="nm" x="16" y="46">STUN parse / response</text>
+        <text class="nm" x="16" y="63">DTLS state machine</text>
+        <text class="nm" x="16" y="80">RFC 5705 key derivation</text>
+        <text class="nm" x="16" y="97">UDP conn bridge</text>
+        <rect class="tag-bg done" x="131" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="138" y="22">DONE</text>
+      </g>
+      <g class="node mostly" data-k="pipeline" transform="translate(1425 360)">
+        <rect width="360" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="25">ForwardingPipeline packet demux</text>
+        <text class="nm" x="16" y="46">STUN / DTLS / RTP / RTCP dispatch, relay hook</text>
+        <rect class="tag-bg mostly" x="306" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="313" y="22">MOST</text>
+      </g>
+      <g class="node mostly" data-k="srtp" transform="translate(1425 492)">
+        <rect width="180" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="25">SRTP sessions</text>
+        <text class="nm" x="16" y="46">AES-CM-HMAC-SHA1-80</text>
+        <rect class="tag-bg mostly" x="126" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="133" y="22">MOST</text>
+      </g>
+      <g class="node done" data-k="subtable" transform="translate(1515 595)">
+        <rect width="180" height="70" rx="8"></rect>
+        <text class="nt" x="16" y="25">SubscriptionTable</text>
+        <text class="nm" x="16" y="46">ArcSwap RCU snapshot</text>
+        <rect class="tag-bg done" x="131" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="138" y="22">DONE</text>
+      </g>
+      <g class="node done" data-k="router" transform="translate(1532 742)">
+        <rect width="146" height="84" rx="8"></rect>
+        <text class="nt" x="16" y="25">RTP Router</text>
+        <text class="nm" x="16" y="46">SSRC rewrite</text>
+        <text class="nm" x="16" y="63">NACK + simulcast gate</text>
+        <rect class="tag-bg done" x="97" y="9" width="39" height="18" rx="5"></rect>
+        <text class="tag" x="104" y="22">DONE</text>
+      </g>
+      <g class="node mostly" data-k="rtcp" transform="translate(1600 505)">
+        <rect width="185" height="86" rx="8"></rect>
+        <text class="nt" x="16" y="25">RTCP + BWE</text>
+        <text class="nm" x="16" y="46">PLI, FIR, NACK, TWCC</text>
+        <text class="nm" x="16" y="63">RR / REMB / BYE TODO</text>
+        <rect class="tag-bg mostly" x="131" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="138" y="22">MOST</text>
+      </g>
+      <g class="node mostly" data-k="relay" transform="translate(1425 870)">
+        <rect width="360" height="80" rx="8"></rect>
+        <text class="nt" x="16" y="25">Inter-SFU QUIC relay</text>
+        <text class="nm" x="16" y="46">connection manager, stream tasks, mTLS, framing, backpressure</text>
+        <text class="nm" x="16" y="63">pipeline target_node stub + cascade open/close gap</text>
+        <rect class="tag-bg mostly" x="306" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="313" y="22">MOST</text>
+      </g>
+      <g class="node planned" data-k="future" transform="translate(1620 190)">
+        <rect width="165" height="116" rx="8"></rect>
+        <text class="nt" x="16" y="25">Deferred v2</text>
+        <text class="nm" x="16" y="46">AV1 dependency desc</text>
+        <text class="nm" x="16" y="63">fresh CanAcceptPeer RPC</text>
+        <text class="nm" x="16" y="80">advanced relay tree opt</text>
+        <rect class="tag-bg planned" x="111" y="9" width="44" height="18" rx="5"></rect>
+        <text class="tag" x="118" y="22">TODO</text>
+      </g>
+
+      <g class="node done" data-k="proto" transform="translate(470 1017)">
+        <rect width="205" height="48" rx="8"></rect>
+        <text class="nt" x="16" y="23">Protobuf contracts</text>
+        <text class="nm" x="16" y="40">raft, sfu_node, policy, gateway, admin</text>
+      </g>
+      <g class="node done" data-k="types" transform="translate(710 1017)">
+        <rect width="205" height="48" rx="8"></rect>
+        <text class="nt" x="16" y="23">Domain types</text>
+        <text class="nm" x="16" y="40">RoomId, PeerId, topology, capacity</text>
+      </g>
+      <g class="node done" data-k="config" transform="translate(950 1017)">
+        <rect width="205" height="48" rx="8"></rect>
+        <text class="nt" x="16" y="23">TOML config</text>
+        <text class="nm" x="16" y="40">gateway, raft, relay, policy, limits</text>
+      </g>
+      <g class="node done" data-k="build" transform="translate(1190 1017)">
+        <rect width="205" height="48" rx="8"></rect>
+        <text class="nt" x="16" y="23">Build layer</text>
+        <text class="nm" x="16" y="40">tonic-build compiles all 5 protos</text>
+      </g>
+    </svg>
+  </section>
+
+  <aside class="side">
+    <section class="side-section">
+      <h2 id="detail-title">SFU Cluster</h2>
+      <div class="meta" id="detail-meta">Click a module or choose a flow</div>
+      <p id="detail-body">The diagram separates client entry, control-plane decisions, replicated state, policy isolation, and the SFU data-plane hot path. Color shows implementation status from the project docs plus source TODOs.</p>
+      <ul id="detail-list">
+        <li>Hot RTP forwarding stays on the SFU node and reads SubscriptionTable snapshots lock-free.</li>
+        <li>Control-plane changes flow through Room Manager, Subscription Engine, Raft, SWIM, and policy RPCs.</li>
+        <li>Mostly complete modules are usable but have named wiring, coverage, or protocol gaps.</li>
+      </ul>
+    </section>
+
+    <section class="side-section">
+      <h2 id="flow-title">Current view</h2>
+      <div class="meta" id="flow-meta">All modules</div>
+      <ul id="flow-list">
+        <li>Use the chips to animate request paths and failure paths.</li>
+        <li>Correctness isolates blockers; All gaps also includes production hardening and planned work.</li>
+      </ul>
+    </section>
+
+    <section class="side-section">
+      <h2>Status</h2>
+      <div class="legend">
+        <span class="done"><i class="dot"></i>complete</span>
+        <span class="mostly"><i class="dot"></i>mostly complete</span>
+        <span class="partial"><i class="dot"></i>partial</span>
+        <span class="planned"><i class="dot"></i>planned / TODO</span>
+      </div>
+    </section>
+
+    <section class="side-section sources">
+      Sources: docs/architecture.md, docs/status.md, docs/components.md, docs/event-architecture.md, docs/control-plane/*.md, docs/data-plane/forwarding.md, src/main.rs, src/lib.rs, and TODO scan across src/.
+    </section>
+  </aside>
+</main>
+
+<script>
+const details = {
+  client: ["WebRTC app", "external client", "Sends signaling through the gateway and media directly to the selected SFU node.", ["Join uses WebSocket or gRPC signaling.", "Media uses ICE, DTLS, SRTP, RTP, and RTCP over UDP.", "Frontend and SDK code are explicitly out of scope for this backend project."]],
+  media: ["Media sockets", "external hot path", "After join negotiation, the client talks to the SFU node directly on UDP.", ["STUN resolves peer address.", "DTLS establishes key material.", "SRTP packets enter the forwarding pipeline."]],
+  operator: ["Operator", "admin actor", "Uses admin REST or gRPC to inspect and manipulate the cluster.", ["Drain node, set capacity, trigger rebalance, force evict, reload policy.", "Some admin intents are logged but not fully persisted to Raft yet."]],
+  main: ["sfu-cluster binary", "src/main.rs", "Single binary dispatches runtime roles: gateway, node, control, or full development mode.", ["Gateway role starts signaling with control-plane dependencies.", "Node role starts UDP, transport, forwarding, and SfuNodeControl.", "Control/full role starts Room Manager, Subscription Engine, NHM, Admin, and state."]],
+  auth: ["Gateway guard", "src/gateway/auth.rs + rate_limiter.rs", "JWT/HMAC auth and token bucket limiting protect the signaling entry point.", ["Dev bypass exists for local use.", "Limits cover client IP and signaling storm protection.", "Gateway remains outside the media hot path."]],
+  session: ["Gateway sessions", "src/gateway/session.rs + websocket.rs", "Session state handles join, leave, ICE, and outbound room notifications.", ["Mostly complete: join/leave/ICE flows are coded.", "Not done: offer/answer SDP passthrough is partially stubbed.", "Not done: WebSocket message framing is partially complete."]],
+  notify: ["Notify dispatcher", "src/gateway/notify.rs", "Room Manager events are fanned out to connected WebSocket sessions.", ["SessionRegistry maps live peers.", "GatewayControl gRPC can push ICE restart and peer join/left signals.", "Used by migration and failure recovery paths."]],
+  admin: ["Admin API", "src/admin/routes.rs + grpc.rs", "Operator surface has REST and tonic services for cluster management.", ["Implemented: 7 REST endpoints plus 7 gRPC RPCs.", "Metrics endpoint exposes structured counters.", "Bearer-token middleware protects REST routes."]],
+  "admin-gaps": ["Admin gaps", "src/admin/grpc.rs + routes.rs", "Admin API still has lower-priority persistence and query gaps.", ["SetNodeCapacity logs intent; Raft capacity override command is deferred.", "Cluster state room list uses a placeholder until Raft exposes a room-list query.", "ReloadPolicy does not yet signal the executor process."]],
+  rm: ["Room Manager", "src/control/room_manager", "Owns room lifecycle, participant placement, topology, node failure handling, and migration.", ["Writes placement decisions to Raft.", "Validates policy decisions against capacity and node health.", "Triggers Subscription Engine recomputes after topology changes."]],
+  se: ["Subscription Engine", "src/control/subscription_engine", "Computes per-subscriber plans and pushes node-local SubscriptionTable snapshots.", ["Plan builder calls SubscriptionPolicy and LayerHintPolicy.", "Diff, versioning, and gRPC push retries are implemented.", "Not done: immediate UpdateLayerConfig push is marked TODO(p2)."]],
+  nhm: ["Health and failure", "src/control/health", "Tracks node liveness and drives recovery and rebalancing.", ["SWIM death events, heartbeat staleness scan, and CPU-window rebalancing exist.", "FailureHandler declares nodes dead in Raft and starts migration.", "Not done: BulkSignalICERestart handoff to gateway is not wired."]],
+  cascade: ["Cascade graph", "src/control/room_manager/cascade.rs", "Builds multi-node relay topology by calling CascadeRoutingPolicy.", ["Default policy can choose direct relay paths.", "Relay depth is bounded by design.", "Not done: relay stream open/close is not invoked from the cascade builder."]],
+  migration: ["Migration scaffold", "src/control/room_manager/migration.rs", "Migration coordinator has the 4-phase protocol and now carries target ICE credentials from Phase 1 into Phase 3.", ["Phase 3 signals ICE restart through GatewayControl when wired.", "Phase 4 can teardown source peer through SfuNodeClientPool.", "Still needs an end-to-end recovery test that proves the client reconnect path works under failure and migration."]],
+  raft: ["Raft strong tier", "src/state/raft", "Linearizable source of truth for room placement and authoritative state changes.", ["State machine applies CreateRoom, DestroyRoom, PlaceParticipant, EvictParticipant, UpdateNodeCapacity.", "Log store and network are openraft-compatible.", "Commit broadcasts wake the Subscription Engine."]],
+  "policy-executor": ["Policy Executor", "src/bin/policy_executor.rs + src/policy", "Separate process exposes the only custom logic surface.", ["Six traits/RPCs: placement, subscription, layer hint, rebalancing, cascade routing, eviction.", "Client enforces 50 ms deadlines and last-good/builtin fallback.", "Executor catches panics and supports SIGHUP reload."]],
+  gossip: ["Gossip hot tier", "src/state/gossip", "Fast eventually consistent cache for membership, capacity, and topology reads.", ["SWIM probes, indirect probes, suspicion reaper, and anti-entropy push are implemented.", "TTL eviction and version-gated upsert exist.", "NodeCapacity is prost-encoded; RoomTopology remains JSON due to no exact proto match."]],
+  "policy-defaults": ["Default policies", "src/policy/defaults.rs", "Built-in algorithms keep the system running when external policy is unavailable.", ["Co-location and fallback placement logic.", "Eager small-room subscription behavior.", "Default layer, rebalancing, cascade, and eviction policies."]],
+  transport: ["Transport", "src/transport", "ICE/STUN and DTLS prepare peer sessions and feed key material to SRTP.", ["STUN Binding Request parse and HMAC-SHA1 integrity are implemented.", "DTLS state machine covers Connecting to Established and Failed.", "UdpChannelConn bridges async UDP to the dtls crate."]],
+  pipeline: ["ForwardingPipeline", "src/forwarding/pipeline.rs", "Synchronous packet classifier for STUN, DTLS, RTP, and RTCP, with relay hooks.", ["Wires transport events to peer address binding and SRTP registration.", "Processes RTP/RTCP through decrypt, jitter, router, and RTCP logic.", "Not done: AV1 Dependency Descriptor parser and some RTCP packet types are TODO."]],
+  srtp: ["SRTP sessions", "src/forwarding/srtp.rs", "Session pool and AES-CM-128-HMAC-SHA1-80 protection for publisher and subscriber streams.", ["Mostly complete implementation.", "Not done: decrypt path lacks an integration test.", "AES-GCM is noted as not implemented because ring does not expose AES counter mode."]],
+  subtable: ["SubscriptionTable", "src/forwarding/subscription_table.rs", "The single writable interface from control plane to media forwarding.", ["New snapshots are swapped atomically.", "Forwarding tasks load by Arc pointer, with no lock or RPC in the hot path.", "Peer address updates enable UDP egress after ICE resolution."]],
+  router: ["RTP Router", "src/forwarding/router.rs", "Hot-path fan-out reads SubscriptionTable entries and emits subscriber packets.", ["SSRC rewriting preserves subscriber-side continuity.", "NACK buffer and simulcast gate are wired.", "Relay hook handles remote subscribers."]],
+  rtcp: ["RTCP and BWE", "src/forwarding/rtcp.rs + bwe.rs", "Feedback and congestion-control support for media quality.", ["Implemented: PLI, FIR, NACK generation, TWCC feedback, receiver/sender report parsing, BWE estimator.", "Not done: subscriber SR/RR, REMB, and BYE handling remain TODO in pipeline.", "TWCC builder notes placeholder structure."]],
+  relay: ["Inter-SFU QUIC relay", "src/relay", "Moves subscribed media between SFU nodes.", ["Connection manager lazily connects with exponential backoff.", "Stream tasks, RELAY_FIN framing, mTLS config, RTT health, and backpressure exist.", "Mostly done gaps: pipeline uses a stub target node in one relay hook; cascade builder does not invoke open/close."]],
+  future: ["Deferred v2", "design and TODO notes", "Known planned work beyond current implementation status.", ["AV1 Dependency Descriptor parsing.", "Direct CanAcceptPeer capacity RPC before Raft placement write.", "Advanced large-room relay tree and hub optimization."]],
+  proto: ["Protobuf contracts", "proto/*.proto", "All five protos compile unconditionally through build.rs.", ["RaftService, SfuNodeControl, PolicyService, GatewayControl, AdminService.", "Shared policy/context types are generated for tonic.", "Contracts are the skeleton for cross-process calls."]],
+  types: ["Domain types", "src/types", "Shared IDs, enums, domain records, events, and error types.", ["NodeId, PeerId, RoomId, TrackId, TransportKey.", "RoomTopology, ParticipantInfo, ClusterSnapshot, NodeCapacity.", "SfuError and SfuResult unify failure paths."]],
+  config: ["TOML config", "src/config", "All documented runtime sections are represented in Rust configuration.", ["Gateway, Raft, relay, rate limit, policy sections.", "config/default.toml provides local defaults.", "Role flags in main.rs supply bind addresses and admin token."]],
+  build: ["Build layer", "build.rs", "tonic-build compiles canonical protocol files.", ["admin.proto, signaling.proto, policy.proto, raft.proto, sfu_node.proto.", "Cargo defines sfu-cluster and policy-executor binaries.", "Generated code is consumed by rpc, gateway, admin, and policy modules."]]
+};
+
+const flows = {
+  all: {
+    title: "All modules",
+    meta: "static architecture",
+    nodes: [],
+    edges: [],
+    items: ["Entry APIs, control decisions, state replication, policy isolation, and data-plane forwarding are all visible.", "Pick a flow to dim unrelated modules and animate one behavior path.", "For every flow chip, the highlighted nodes plus highlighted arrows are the intended path for that behavior."]
+  },
+  join: {
+    title: "Participant join",
+    meta: "client to room placement to SFU InitIce",
+    nodes: ["client", "auth", "session", "rm", "raft", "gossip", "policy-executor", "transport", "pipeline", "se", "subtable", "notify"],
+    edges: ["e-client-gw", "e-gw-auth", "e-auth-session", "e-session-rm", "e-rm-state", "e-rm-policy", "e-rm-sfu", "e-rm-se", "e-se-push", "e-node-subtable"],
+    items: ["Highlighted nodes and arrows show the full join path.", "Gateway authenticates and rate-limits the signaling session.", "Room Manager chooses placement, validates capacity, writes Raft, and calls SfuNode InitIce.", "Subscription Engine recomputes and pushes SubscriptionTable snapshots."]
+  },
+  rtp: {
+    title: "RTP hot path",
+    meta: "no control-plane dependency per packet",
+    nodes: ["media", "transport", "pipeline", "srtp", "subtable", "router", "rtcp"],
+    edges: ["e-client-node", "e-transport-pipeline", "e-pipeline-srtp", "e-srtp-router", "e-node-subtable", "e-subtable-router", "e-router-rtcp"],
+    items: ["Highlighted nodes and arrows show the full packet forwarding path.", "UDP packet is classified synchronously.", "SRTP decrypt, jitter handling, router lookup, simulcast gate, SSRC rewrite, and SRTP egress happen on the node.", "The router only performs an atomic SubscriptionTable load for routing decisions."]
+  },
+  subscription: {
+    title: "Subscription recompute",
+    meta: "Raft commit to node snapshot",
+    nodes: ["raft", "se", "policy-executor", "policy-defaults", "subtable", "router", "gossip"],
+    edges: ["e-raft-se", "e-se-policy", "e-se-push", "e-node-subtable", "e-subtable-router"],
+    items: ["Highlighted nodes and arrows show the subscription update path.", "Raft commit broadcast triggers recompute.", "SubscriptionPolicy and LayerHintPolicy return a plan; defaults protect outages.", "Diff push has retry/backoff, then node swaps the new table."]
+  },
+  relay: {
+    title: "Inter-SFU relay",
+    meta: "remote publisher to local subscribers",
+    nodes: ["se", "cascade", "policy-executor", "relay", "router", "rtcp", "nhm", "gossip"],
+    edges: ["e-se-policy", "e-se-relay", "e-router-relay", "e-relay-router", "e-relay-health"],
+    warn: ["cascade", "relay"],
+    items: ["Highlighted nodes and arrows show the relay orchestration and packet path.", "Subscription Engine computes relay demand from cross-node subscriptions.", "Relay layer has QUIC connection, stream lifecycle, mTLS, framing, health, and backpressure.", "Remaining gap: cascade graph builder does not directly invoke relay open/close; one pipeline hook still has a stub target node."]
+  },
+  failure: {
+    title: "Node failure recovery",
+    meta: "SWIM death to migration and ICE restart",
+    nodes: ["gossip", "nhm", "rm", "raft", "migration", "notify", "session", "transport", "relay"],
+    edges: ["e-gossip-nhm", "e-nhm-rm", "e-rm-state", "e-rm-sfu", "e-session-sfu"],
+    warn: ["nhm", "migration"],
+    items: ["Highlighted nodes and arrows show failure detection through client reconnection.", "SWIM death or heartbeat staleness reaches NodeHealthMonitor.", "FailureHandler marks dead in Raft and initiates Room Manager migration.", "Remaining gap: BulkSignalICERestart gateway handoff is not wired; migration ICE credentials still use placeholders in one path."]
+  },
+  migration: {
+    title: "Participant migration",
+    meta: "prepare target, signal ICE restart, teardown source",
+    nodes: ["rm", "migration", "transport", "relay", "notify", "session", "raft", "router"],
+    edges: ["e-rm-sfu", "e-session-sfu", "e-rm-state", "e-router-relay", "e-relay-router"],
+    warn: ["migration"],
+    items: ["Highlighted nodes and arrows show the migration control and media drain path.", "Target SFU prepares a peer session and old node can pre-relay during drain.", "Gateway signals ICE restart so the client reconnects to the target node.", "ICE ufrag/pwd are now scaffolded from the target InitIce SDP answer; this still needs an end-to-end migration/failover proof."]
+  },
+  admin: {
+    title: "Admin operation",
+    meta: "operator to control plane and state",
+    nodes: ["operator", "admin", "admin-gaps", "rm", "nhm", "raft", "policy-executor", "policy-defaults"],
+    edges: ["e-client-admin", "e-admin-rm", "e-admin-state", "e-admin-policy"],
+    warn: ["admin-gaps"],
+    items: ["Highlighted nodes and arrows show the operator command path.", "Admin REST/gRPC can drain, trigger rebalance, inspect room, evict, and request policy reload.", "Some operational state is still placeholder-level: capacity override is not persisted, room listing is incomplete, and reload does not signal the executor."]
+  },
+  correctness: {
+    title: "Correctness blockers",
+    meta: "features still needed for an end-to-end correct cluster",
+    nodes: ["session", "rm", "se", "nhm", "cascade", "migration", "pipeline", "srtp", "rtcp", "relay", "admin-gaps"],
+    edges: ["e-session-rm", "e-rm-sfu", "e-rm-se", "e-se-push", "e-se-relay", "e-gossip-nhm", "e-nhm-rm", "e-router-relay", "e-relay-router", "e-admin-state"],
+    warn: ["session", "nhm", "cascade", "migration", "pipeline", "srtp", "rtcp", "relay", "admin-gaps"],
+    items: ["Correctness means the minimum missing work that can break end-to-end room operation, multi-node media, or failover.", "Must fix for correct room operation: full WebSocket framing and SDP offer/answer passthrough.", "Must fix for multi-node correctness: relay target selection, cascade open/close invocation, and relay demand to stream lifecycle wiring.", "Must fix for failover correctness: BulkSignalICERestart handoff plus an end-to-end migration/failure recovery proof.", "Should fix before production: RTCP REMB/BYE/SR/RR handling, SRTP decrypt integration coverage, per-call SFU client retry, and admin capacity override persistence."]
+  },
+  policy: {
+    title: "Policy fallback",
+    meta: "custom algorithms with bounded blast radius",
+    nodes: ["rm", "se", "nhm", "policy-executor", "policy-defaults", "raft", "gossip"],
+    edges: ["e-rm-policy", "e-se-policy", "e-nhm-state"],
+    items: ["Highlighted nodes and arrows show every policy caller and fallback target.", "Control plane calls policy over gRPC with a 50 ms deadline.", "Timeout, executor outage, or panic falls back to last-good or built-in defaults.", "Policy never runs in the media hot path."]
+  },
+  gaps: {
+    title: "All gaps",
+    meta: "blockers, hardening, and planned work",
+    nodes: ["session", "admin-gaps", "cascade", "migration", "nhm", "pipeline", "srtp", "rtcp", "relay", "future"],
+    edges: ["e-session-rm", "e-se-relay", "e-gossip-nhm", "e-transport-pipeline", "e-router-relay", "e-relay-health", "e-admin-state"],
+    warn: ["session", "admin-gaps", "cascade", "migration", "nhm", "pipeline", "srtp", "rtcp", "relay", "future"],
+    items: ["All gaps is broader than Correctness: it highlights blockers, hardening work, and planned v2 items in one view.", "Gateway SDP passthrough and WebSocket message framing are partial.", "Cascade relay open/close and failure bulk ICE restart handoff remain incomplete.", "Admin capacity override, room list, policy reload, AV1 parser, selected RTCP handling, SRTP decrypt integration coverage, and recovery proof tests are still TODOs."]
+  }
+};
+
+const edgeNodes = {
+  "e-client-gw": ["client", "main"],
+  "e-client-node": ["media", "transport"],
+  "e-client-admin": ["operator", "admin"],
+  "e-gw-auth": ["main", "auth"],
+  "e-auth-session": ["auth", "session"],
+  "e-session-rm": ["session", "rm"],
+  "e-session-sfu": ["session", "pipeline"],
+  "e-rm-state": ["rm", "raft"],
+  "e-rm-policy": ["rm", "policy-executor"],
+  "e-rm-sfu": ["rm", "pipeline"],
+  "e-rm-se": ["rm", "se"],
+  "e-se-policy": ["se", "policy-executor"],
+  "e-se-state": ["se", "raft"],
+  "e-se-push": ["se", "pipeline"],
+  "e-se-relay": ["se", "relay"],
+  "e-raft-se": ["raft", "se"],
+  "e-nhm-state": ["nhm", "gossip"],
+  "e-nhm-rm": ["nhm", "rm"],
+  "e-gossip-nhm": ["gossip", "nhm"],
+  "e-relay-health": ["relay", "nhm"],
+  "e-admin-rm": ["admin", "rm"],
+  "e-admin-state": ["admin", "raft"],
+  "e-admin-policy": ["admin", "policy-executor"],
+  "e-node-subtable": ["srtp", "subtable"],
+  "e-subtable-router": ["subtable", "router"],
+  "e-transport-pipeline": ["transport", "pipeline"],
+  "e-pipeline-srtp": ["pipeline", "srtp"],
+  "e-srtp-router": ["srtp", "router"],
+  "e-router-rtcp": ["router", "rtcp"],
+  "e-router-relay": ["router", "relay"],
+  "e-relay-router": ["relay", "router"]
+};
+
+const stage = document.getElementById("stage");
+const chips = document.getElementById("chips");
+const title = document.getElementById("detail-title");
+const meta = document.getElementById("detail-meta");
+const body = document.getElementById("detail-body");
+const list = document.getElementById("detail-list");
+const flowTitle = document.getElementById("flow-title");
+const flowMeta = document.getElementById("flow-meta");
+const flowList = document.getElementById("flow-list");
+
+function setList(el, items) {
+  el.innerHTML = "";
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    el.appendChild(li);
+  }
+}
+
+function selectNode(key) {
+  const data = details[key];
+  if (!data) return;
+  document.querySelectorAll(".node").forEach((node) => node.classList.toggle("sel", node.dataset.k === key));
+  title.textContent = data[0];
+  meta.textContent = data[1];
+  body.textContent = data[2];
+  setList(list, data[3]);
+}
+
+function setFlow(name) {
+  const flow = flows[name] || flows.all;
+  const litNodes = new Set(flow.nodes || []);
+  for (const edge of flow.edges || []) {
+    for (const key of edgeNodes[edge] || []) litNodes.add(key);
+  }
+  for (const key of flow.warn || []) litNodes.add(key);
+  chips.querySelectorAll(".chip").forEach((chip) => chip.classList.toggle("on", chip.dataset.flow === name));
+  document.querySelectorAll(".node, .edge, .elabel").forEach((el) => el.classList.remove("lit", "warn"));
+  stage.classList.toggle("flowing", name !== "all");
+
+  for (const key of litNodes) {
+    const node = document.querySelector(`.node[data-k="${key}"]`);
+    if (node) node.classList.add("lit");
+  }
+  for (const key of flow.warn || []) {
+    const node = document.querySelector(`.node[data-k="${key}"]`);
+    if (node) node.classList.add("warn");
+  }
+  for (const edge of flow.edges || []) {
+    const path = document.getElementById(edge);
+    if (path) path.classList.add("lit");
+    const label = document.querySelector(`.elabel[data-e="${edge}"]`);
+    if (label) label.classList.add("lit");
+  }
+
+  flowTitle.textContent = flow.title;
+  flowMeta.textContent = flow.meta;
+  setList(flowList, flow.items);
+}
+
+document.querySelectorAll(".node").forEach((node) => {
+  node.addEventListener("click", () => selectNode(node.dataset.k));
+});
+
+chips.addEventListener("click", (event) => {
+  const chip = event.target.closest(".chip");
+  if (chip) setFlow(chip.dataset.flow);
+});
+
+document.getElementById("themeToggle").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = !root.classList.contains("dark");
+  root.classList.toggle("dark", dark);
+  localStorage.setItem("sfu-diagram-theme", dark ? "dark" : "light");
+});
+</script>
+</body>
+</html>

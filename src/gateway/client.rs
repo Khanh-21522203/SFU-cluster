@@ -11,6 +11,16 @@ use crate::rpc::signaling_proto::{
 use crate::types::{PeerId, RoomId, SfuError, SfuResult, TrackId};
 use tonic::transport::Channel;
 
+/// Full ICE restart payload for one peer in a bulk recovery batch.
+#[derive(Debug, Clone)]
+pub struct IceRestartSignal {
+    pub peer_id:        PeerId,
+    pub target_node_id: String,
+    pub ice_ufrag:      String,
+    pub ice_pwd:        String,
+    pub ice_candidates: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // GatewayControlGrpcClient
 // ---------------------------------------------------------------------------
@@ -71,15 +81,15 @@ impl GatewayControlGrpcClient {
     /// Signal multiple peers to restart ICE simultaneously (bulk recovery).
     pub async fn bulk_signal_ice_restart(
         &self,
-        peers: Vec<(PeerId, String, Vec<String>)>,  // (peer_id, target_node, candidates)
+        peers: Vec<IceRestartSignal>,
     ) -> SfuResult<()> {
-        let entries = peers.into_iter().map(|(peer_id, target, candidates)| {
+        let entries = peers.into_iter().map(|signal| {
             PeerIceRestartEntry {
-                peer_id:        peer_id.0,
-                target_node_id: target,
-                ice_ufrag:      String::new(),
-                ice_pwd:        String::new(),
-                ice_candidates: candidates,
+                peer_id:        signal.peer_id.0,
+                target_node_id: signal.target_node_id,
+                ice_ufrag:      signal.ice_ufrag,
+                ice_pwd:        signal.ice_pwd,
+                ice_candidates: signal.ice_candidates,
             }
         }).collect();
 

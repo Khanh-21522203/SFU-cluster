@@ -22,8 +22,7 @@ use tonic::{Request, Response, Status};
 use crate::gateway::notify::{ServerMessage, SessionRegistry};
 use crate::rpc::signaling_proto::{
     gateway_control_server::GatewayControl,
-    BulkIceRestartRequest, BulkIceRestartRequest as _,
-    GatewayAck, IceCandidateDelivery, IceRestartRequest,
+    BulkIceRestartRequest, GatewayAck, IceCandidateDelivery, IceRestartRequest,
     PeerJoinedEvent, PeerLeftEvent,
 };
 use crate::types::{PeerId, RoomId, TrackId};
@@ -62,7 +61,10 @@ impl GatewayControl for GatewayControlService {
         let peer_id = PeerId(req.peer_id.clone());
 
         let msg = ServerMessage::IceRestart {
-            ice_candidates: req.ice_candidates,
+            target_node_id: req.target_node_id.clone(),
+            ice_ufrag:      req.ice_ufrag.clone(),
+            ice_pwd:        req.ice_pwd.clone(),
+            ice_candidates: req.ice_candidates.clone(),
         };
 
         let sent = self.registry.send(&peer_id, msg);
@@ -89,6 +91,9 @@ impl GatewayControl for GatewayControlService {
         for entry in &req.peers {
             let peer_id = PeerId(entry.peer_id.clone());
             let msg = ServerMessage::IceRestart {
+                target_node_id: entry.target_node_id.clone(),
+                ice_ufrag:      entry.ice_ufrag.clone(),
+                ice_pwd:        entry.ice_pwd.clone(),
                 ice_candidates: entry.ice_candidates.clone(),
             };
             if self.registry.send(&peer_id, msg) {
@@ -144,11 +149,8 @@ impl GatewayControl for GatewayControlService {
         let req     = request.into_inner();
         let peer_id = PeerId(req.peer_id.clone());
 
-        // Re-use IceRestart with a single candidate (IceCandidate variant
-        // does not yet exist in ServerMessage; add it here as a single-element
-        // IceRestart so the client-side ICE agent can process it).
-        let msg = ServerMessage::IceRestart {
-            ice_candidates: vec![req.candidate.clone()],
+        let msg = ServerMessage::IceCandidate {
+            candidate: req.candidate.clone(),
         };
 
         let sent = self.registry.send(&peer_id, msg);

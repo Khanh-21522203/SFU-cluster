@@ -103,6 +103,8 @@ pub struct MigrationState {
     /// ICE credentials returned by the target node during Phase 1.
     /// Populated after a successful `InitIce` RPC; used in Phase 3.
     pub target_answer_sdp:       String,
+    pub target_ice_ufrag:        String,
+    pub target_ice_pwd:          String,
     pub target_ice_candidates:   Vec<String>,
 }
 
@@ -122,6 +124,8 @@ impl MigrationState {
             started_at: Instant::now(),
             error: None,
             target_answer_sdp:     String::new(),
+            target_ice_ufrag:      String::new(),
+            target_ice_pwd:        String::new(),
             target_ice_candidates: Vec::new(),
         }
     }
@@ -245,11 +249,11 @@ impl MigrationCoordinator {
                     // node allocates ICE credentials and sends a bare answer).
                     match client.init_ice(&peer_id, &state.room_id, "").await {
                         Ok((answer_sdp, ice_candidates)) => {
-                            let mut map = self.migrations.lock().await;
-                            if let Some(s) = map.get_mut(&peer_id) {
-                                s.target_answer_sdp     = answer_sdp;
-                                s.target_ice_candidates = ice_candidates;
-                            }
+                            let creds = extract_ice_credentials(&answer_sdp);
+                            state.target_answer_sdp     = answer_sdp;
+                            state.target_ice_ufrag      = creds.ufrag;
+                            state.target_ice_pwd        = creds.pwd;
+                            state.target_ice_candidates = ice_candidates;
                             tracing::info!(%peer_id, %target_node,
                                 "Phase 1: InitIce on target node succeeded");
                         }
@@ -310,7 +314,7 @@ impl MigrationCoordinator {
     /// Signal the client (via the Signal Gateway) to perform an ICE restart
     /// and connect to the target node.
     pub async fn phase3_ice_restart(&self, peer_id: &PeerId) -> SfuResult<()> {
-        let (target_node, source_node) = {
+        let (target_node, source_node, ice_ufrag, ice_pwd, ice_candidates) = {
             let mut map = self.migrations.lock().await;
             let state = map
                 .get_mut(peer_id)
@@ -322,21 +326,22 @@ impl MigrationCoordinator {
                 target = %state.target_node,
                 "Migration Phase 3: signalling ICE restart to client"
             );
-            (state.target_node.clone(), state.source_node.clone())
+            (
+                state.target_node.clone(),
+                state.source_node.clone(),
+                state.target_ice_ufrag.clone(),
+                state.target_ice_pwd.clone(),
+                state.target_ice_candidates.clone(),
+            )
         };
 
         if let Some(gw) = self.get_gateway() {
-            // TODO(p2): pass real ICE credentials from Phase 1 InitIce response.
-            // Phase 1 (`phase1_prepare`) calls `InitIce` on the target node and
-            // gets back `(answer_sdp, ice_candidates)`.  Store them in the
-            // `MigrationPlan` struct, then read `plan.target_ufrag` and
-            // `plan.target_pwd` here instead of empty strings.
             if let Err(e) = gw.signal_ice_restart(
                 peer_id,
                 &target_node.0,
-                "", // ufrag — from Phase 1 InitIce response (see TODO above)
-                "", // pwd
-                vec![],
+                &ice_ufrag,
+                &ice_pwd,
+                ice_candidates,
             ).await {
                 tracing::warn!(%peer_id, error = %e, "Phase 3: gateway ICE restart RPC failed");
             }

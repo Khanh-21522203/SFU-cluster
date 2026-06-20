@@ -32,7 +32,14 @@ pub enum ServerMessage {
     },
     /// Server-initiated ICE restart (node failure / migration).
     IceRestart {
+        target_node_id: String,
+        ice_ufrag:      String,
+        ice_pwd:        String,
         ice_candidates: Vec<String>,
+    },
+    /// Trickle ICE candidate from the SFU node to the client.
+    IceCandidate {
+        candidate: String,
     },
     /// Another participant entered the same room.
     PeerJoined {
@@ -202,9 +209,20 @@ impl NotifyDispatcher {
                     tracing::debug!(%room_id, %peer_id, "NotifyDispatcher: PeerLeft");
                     self.registry.fan_out_peer_left(&room_id, &peer_id);
                 }
-                Ok(RoomEvent::IceRestartRequired { peer_id, ice_candidates }) => {
+                Ok(RoomEvent::IceRestartRequired {
+                    peer_id,
+                    target_node_id,
+                    ice_ufrag,
+                    ice_pwd,
+                    ice_candidates,
+                }) => {
                     tracing::info!(%peer_id, "NotifyDispatcher: IceRestart");
-                    self.registry.send(&peer_id, ServerMessage::IceRestart { ice_candidates });
+                    self.registry.send(&peer_id, ServerMessage::IceRestart {
+                        target_node_id,
+                        ice_ufrag,
+                        ice_pwd,
+                        ice_candidates,
+                    });
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(

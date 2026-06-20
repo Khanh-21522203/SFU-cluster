@@ -703,10 +703,14 @@ impl RoomManager {
                     match self.sfu_pool.get_or_connect(&decision.node_id).await {
                         Ok(client) => {
                             match client.init_ice(peer_id, room_id, "").await {
-                                Ok((_, ice_candidates)) => {
+                                Ok((answer_sdp, ice_candidates)) => {
+                                    let creds = extract_ice_credentials(&answer_sdp);
                                     // Signal affected peer to restart ICE on the new node.
                                     let _ = self.event_tx.send(RoomEvent::IceRestartRequired {
                                         peer_id:        (*peer_id).clone(),
+                                        target_node_id: decision.node_id.0.clone(),
+                                        ice_ufrag:      creds.ufrag,
+                                        ice_pwd:        creds.pwd,
                                         ice_candidates,
                                     });
                                 }
